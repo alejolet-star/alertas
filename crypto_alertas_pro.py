@@ -60,6 +60,10 @@ FILTRO_4H = True         # exige tendencia mayor 4h a favor (para 15m y 30m)
 CADA_SEGUNDOS = 60
 MAX_POR_HORA = 4         # tope de seguridad (no es objetivo): salen solo las que superan MIN_CALIDAD
 MIN_CALIDAD = 75         # puntaje minimo (0-100): si nada lo supera, no llega nada
+CAPITAL = 100.0          # tu capital en USDT (solo para calcular el tamano de la posicion)
+RIESGO_PCT = 1.0         # % del capital que arriesgas por operacion
+LEV_MAX = 3              # apalancamiento maximo sugerido
+MARGEN_MAX_PCT = 25      # % maximo del capital como margen en una sola operacion
 COOLDOWN_H = 4           # no repite la misma moneda y direccion durante estas horas
 
 ADX_MIN = 20
@@ -711,6 +715,17 @@ FNG_ES = {"Extreme Fear": "miedo extremo", "Fear": "miedo", "Neutral": "neutral"
           "Extreme Greed": "codicia extrema"}
 
 
+def tamano_posicion(stop_frac):
+    """Cuanto abrir para perder solo RIESGO_PCT del capital si toca el stop, sin pasar el margen maximo."""
+    riesgo = CAPITAL * RIESGO_PCT / 100
+    margen_max = CAPITAL * MARGEN_MAX_PCT / 100
+    nocional = min(riesgo / max(stop_frac, 1e-9), margen_max * LEV_MAX)
+    lev = max(1, min(LEV_MAX, int(nocional / margen_max + 0.999)))
+    perdida = nocional * stop_frac
+    return (f"💼 Con {CAPITAL:.0f} USDT: usa {nocional / lev:.0f} USDT de margen con {lev}x "
+            f"(posicion de {nocional:.0f} USDT). Si toca el stop perdes ~{perdida:.2f} USDT.")
+
+
 def armar(simbolo, tf, d, velas, cal, eventos, noticias, fng, score=None):
     """Mensaje facil de leer: que, cuanto arriesgas, cuanto podes ganar y que tan fuerte es la senal."""
     i = len(velas) - 1
@@ -732,6 +747,7 @@ def armar(simbolo, tf, d, velas, cal, eventos, noticias, fng, score=None):
          f"🛑 Stop: {fmt(stop)} ({(stop / p - 1) * 100:+.1f}%). Si llega ahi, la idea fallo.",
          f"🎯 Objetivo: {fmt(obj)} ({(obj / p - 1) * 100:+.1f}%)",
          f"⚖️ Arriesgas {abs(stop / p - 1) * 100:.1f}% para ganar {abs(obj / p - 1) * 100:.1f}%", "",
+         tamano_posicion(abs(stop / p - 1)), "",
          f"📊 Fuerza de la senal: {fuerza} ({n_ok}/{N_IND})", barra]
     if score is not None:
         L.append(f"⭐ Calidad de la senal: {score}/100")
