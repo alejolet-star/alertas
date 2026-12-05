@@ -39,8 +39,10 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
 # ================================ CONFIGURACION ===============================
-SIMBOLOS_BASE = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "ADAUSDT", "LINKUSDT", "LTCUSDT", "BNBUSDT"]
-AUTO_TOP = True          # suma automaticamente las monedas con mas volumen en Binance (se actualiza cada dia)
+SIMBOLOS_BASE = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "ADAUSDT", "LINKUSDT", "LTCUSDT", "BNBUSDT",
+                 "XRPUSDT", "DOGEUSDT", "AVAXUSDT", "TRXUSDT", "DOTUSDT", "TONUSDT", "NEARUSDT", "SUIUSDT",
+                 "AAVEUSDT", "UNIUSDT", "ATOMUSDT", "INJUSDT", "ARBUSDT", "OPUSDT", "APTUSDT"]
+AUTO_TOP = False         # True = suma ademas las mas operadas de Binance (puede traer monedas raras)
 TOP_N = 20               # cuantas de las mas operadas (USDT) se agregan a tu lista base
 SIMBOLOS_EXTRA = ["XRPUSDT", "DOGEUSDT", "AVAXUSDT", "TRXUSDT", "DOTUSDT", "TONUSDT", "NEARUSDT", "SUIUSDT",
                   "AAVEUSDT", "UNIUSDT", "ATOMUSDT", "INJUSDT", "ARBUSDT", "OPUSDT", "APTUSDT"]  # si falla la API
@@ -56,6 +58,9 @@ ATR_STOP = 1.5           # stop = ATR_STOP * ATR desde la entrada
 USAR_SHORT = True
 FILTRO_4H = True         # exige tendencia mayor 4h a favor (para 15m y 30m)
 CADA_SEGUNDOS = 60
+MAX_POR_HORA = 4         # tope de seguridad (no es objetivo): salen solo las que superan MIN_CALIDAD
+MIN_CALIDAD = 75         # puntaje minimo (0-100): si nada lo supera, no llega nada
+COOLDOWN_H = 4           # no repite la misma moneda y direccion durante estas horas
 
 ADX_MIN = 20
 RSI_MAX_LONG = 75        # no comprar si ya esta muy sobrecomprado
@@ -85,6 +90,11 @@ CALENDARIO_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 TF_MS = {"15m": 900000, "30m": 1800000, "1h": 3600000, "4h": 14400000}
 WARM = 100
 UA = {"User-Agent": "Mozilla/5.0 (crypto-alertas)"}
+try:
+    from zoneinfo import ZoneInfo
+    TZ_LON, TZ_NY, TZ_TOK = ZoneInfo("Europe/London"), ZoneInfo("America/New_York"), ZoneInfo("Asia/Tokyo")
+except Exception:    # sin base de zonas horarias: usa horas fijas (invierno)
+    TZ_LON, TZ_NY, TZ_TOK = timezone.utc, timezone(timedelta(hours=-5)), timezone(timedelta(hours=9))
 
 
 # ------------------------------- INDICADORES ---------------------------------
@@ -357,6 +367,43 @@ def linea(m):
     return f"n={m['n']:3d} acierto={m['win']:4.0f}% esperanza={m['exp']:+.2f}R PF={pf} total={m['tot']:+.1f}R"
 
 
+def semaforo(m):
+    if m["n"] >= 30 and m["exp"] >= 0.15 and m["pf"] >= 1.3:
+        return "🟢"
+    if m["n"] >= 15 and m["exp"] > 0.05:
+        return "🟡"
+    return "⚪"
+
+
+def texto_resumen(resumen):
+    """Resumen en lenguaje simple. resumen = [(simbolo, tf, votos, rr, atr, m_train, m_test), ...]"""
+    tests = [x[6] for x in resumen]
+    n_comb = len(tests)
+    gan = sum(1 for m in tests if m["exp"] > 0)
+    n_tr = sum(m["n"] for m in tests)
+    tot = sum(m["tot"] for m in tests)
+    exp = tot / n_tr if n_tr else 0.0
+    top = sorted(resumen, key=lambda x: -x[6]["exp"])[:5]
+    verdes = [x for x in resumen if semaforo(x[6]) == "🟢"]
+    L = ["RESUMEN SIMPLE",
+         f"Probe {n_comb} combinaciones (moneda + temporalidad) con datos que el bot NO habia visto.",
+         f"- Ganaron: {gan} de {n_comb}. Perdieron: {n_comb - gan}.",
+         f"- Promedio de TODAS juntas: {exp:+.2f}R por operacion ({n_tr} operaciones en total).",
+         "(1R = lo que arriesgas en cada operacion. +0.10R = ganas el 10% de lo que arriesgas, en promedio.)",
+         "", "Las 5 mejores:"]
+    for s, tf, vm, rr, am, _, te in top:
+        L.append(f"{semaforo(te)} {s.replace('USDT', '')} {tf}: {te['n']} operaciones, acierta {te['win']:.0f}%, "
+                 f"total {te['tot']:+.1f}R")
+    L += ["", "🟢 evidencia razonable | 🟡 prometedora | ⚪ sin evidencia (puede ser suerte)", ""]
+    if verdes:
+        L.append("VEREDICTO: hay al menos una combinacion con evidencia razonable. Seguir probando en simulacion.")
+    elif exp > 0.05:
+        L.append("VEREDICTO: resultados mixtos y poco concluyentes. Seguir probando en simulacion, sin dinero real.")
+    else:
+        L.append("VEREDICTO: sin ventaja demostrada. En conjunto da casi cero o negativo. No operar con dinero real.")
+    return "\n".join(L)
+
+
 def backtest():
     print(f"BACKTEST ({BT_VELAS} velas, comision {BT_COMISION * 100:.1f}%/lado). Se elige con el 60% inicial (train)")
     print("y se verifica en el 40% final (test), que el modelo no vio. Resultado en R (1R = riesgo por operacion).\n")
@@ -400,13 +447,7 @@ def backtest():
             resumen.append((s, tf, vm, rr, am, m_tr, m_te))
             time.sleep(0.2)
     if resumen:
-        print("\nRESUMEN (solo cuentan los que ganan tambien en TEST, con 5+ operaciones):")
-        buenos = [x for x in resumen if x[6]["exp"] > 0 and x[6]["n"] >= 5]
-        for s, tf, vm, rr, am, _, te in sorted(buenos, key=lambda x: -x[6]["exp"]):
-            print(f"  {s:8} {tf:4} votos>={vm} RR={rr} ATR={am}  test {linea(te)}")
-        if not buenos:
-            print("  Ninguna combinacion mantuvo ventaja en test. Eso tambien es informacion valiosa.")
-        print("\nOJO: pocas operaciones = resultados poco fiables. Si train es muy bueno y test malo, es sobreajuste.")
+        print("\n" + texto_resumen(resumen))
 
 
 # ---------------------------------- DATOS ------------------------------------
@@ -582,25 +623,139 @@ def fmt(p):
     return f"{p:,.2f}" if p >= 1 else f"{p:.5f}"
 
 
-def armar(simbolo, tf, d, velas, cal, eventos, noticias, fng):
+def sesion_mercado(ahora=None):
+    """(puntos 0-10, nombre, en_apertura). Londres 08:00-16:30, Nueva York 09:30-16:00, Tokio 09:00-15:00 (hora local)."""
+    ahora = ahora or datetime.now(timezone.utc)
+
+    def abierto(tz, h1, m1, h2, m2):
+        t = ahora.astimezone(tz)
+        if t.weekday() >= 5:
+            return False, False
+        ini = t.replace(hour=h1, minute=m1, second=0, microsecond=0)
+        fin = t.replace(hour=h2, minute=m2, second=0, microsecond=0)
+        return ini <= t < fin, ini <= t < ini + timedelta(minutes=15)
+
+    lon, a1 = abierto(TZ_LON, 8, 0, 16, 30)
+    ny, a2 = abierto(TZ_NY, 9, 30, 16, 0)
+    tok, a3 = abierto(TZ_TOK, 9, 0, 15, 0)
+    ap = a1 or a2 or a3
+    if lon and ny:
+        return 10, "Londres + Nueva York (maxima liquidez)", ap
+    if ny:
+        return 8, "Nueva York", ap
+    if lon:
+        return 6, "Londres", ap
+    if tok:
+        return 4, "Tokio", ap
+    if ahora.weekday() >= 5:
+        return 0, "Fin de semana (poca liquidez)", ap
+    return 0, "Fuera del horario de los grandes mercados", ap
+
+
+TIPO_OP = {"15m": ("⚡ SCALPING", "minutos a 2-3 horas. Cerrala hoy mismo"),
+           "30m": ("📅 INTRADIA", "de 2 a 12 horas. Cerrala en el dia"),
+           "1h": ("📅 INTRADIA", "de 4 a 24 horas"),
+           "4h": ("🗓️ SWING", "de 1 a 3 dias. Es la mas lenta y la mas solida")}
+PESO_TF = {"15m": 3, "30m": 6, "1h": 8, "4h": 10}
+
+
+def puntaje_calidad(simbolo, tf, d, velas, cal, noticias, ahora=None):
+    """Calidad de la senal de 0 a 100: votos 35, fuerza ADX 15, temporalidad 10, noticias 10, stop razonable 10,
+    volumen 10, horario de mercados 10 (menos 10 si es la apertura de Londres, Nueva York o Tokio)."""
+    i = len(velas) - 1
+    n_ok = sum(1 for x in cal["votos"][i] if x == d)
+    pts = 35 * n_ok / N_IND
+    pts += 15 * min(cal["adx"][i], 40) / 40
+    pts += PESO_TF.get(tf, 3)
+    pn, _ = puntaje_noticias(noticias, simbolo)
+    pts += 10 * (max(-3, min(3, pn * d)) + 3) / 6
+    stop_pct = ATR_STOP * cal["atr"][i] / velas[i]["c"] * 100
+    pts += 10 if 0.5 <= stop_pct <= 3 else 5 if stop_pct <= 5 else 0
+    v = [x["v"] for x in velas[-21:-1]]
+    vr = velas[i]["v"] / (sum(v) / len(v)) if v and sum(v) else 1.0
+    pts += 10 * min(vr, 2) / 2
+    ses, _, ap = sesion_mercado(ahora)
+    pts += ses - (10 if ap else 0)
+    return int(round(max(0, min(100, pts))))
+
+
+def procesar_candidatos(cands, est, ahora=None):
+    """Elige las mejores senales respetando el maximo por hora y la pausa por moneda. est se guarda entre corridas."""
+    ahora = ahora or time.time()
+    est["enviadas"] = [t for t in est.get("enviadas", []) if ahora - t < 3600]
+    est["cooldown"] = {k: t for k, t in est.get("cooldown", {}).items() if ahora - t < COOLDOWN_H * 3600}
+    libres = MAX_POR_HORA - len(est["enviadas"])
+    elegidas = []
+    hora = datetime.now().strftime("%H:%M:%S")
+    for c in sorted(cands, key=lambda c: -c["score"]):
+        clave = f"{c['sym']}|{c['d']}"
+        etiqueta = f"{hora} {c['sym']} {c['tf']} {'LONG' if c['d'] == 1 else 'SHORT'} calidad {c['score']}"
+        if c["score"] < MIN_CALIDAD:
+            print(f"{etiqueta}: descartada (menos de {MIN_CALIDAD})")
+        elif clave in est["cooldown"]:
+            print(f"{etiqueta}: descartada (ya avise de esta moneda hace poco)")
+        elif libres <= 0:
+            print(f"{etiqueta}: descartada (limite de {MAX_POR_HORA} por hora)")
+        else:
+            print("\a" + hora + "\n" + c["msg"] + "\n")
+            telegram(c["msg"])
+            est["enviadas"].append(ahora)
+            est["cooldown"][clave] = ahora
+            libres -= 1
+            elegidas.append(c)
+    return elegidas
+
+
+AR = timezone(timedelta(hours=-3))
+FNG_ES = {"Extreme Fear": "miedo extremo", "Fear": "miedo", "Neutral": "neutral", "Greed": "codicia",
+          "Extreme Greed": "codicia extrema"}
+
+
+def armar(simbolo, tf, d, velas, cal, eventos, noticias, fng, score=None):
+    """Mensaje facil de leer: que, cuanto arriesgas, cuanto podes ganar y que tan fuerte es la senal."""
     i = len(velas) - 1
     p, a = velas[i]["c"], cal["atr"][i]
-    stop = p - d * ATR_STOP * a
-    obj = p + d * RR * ATR_STOP * a
-    ok = [NOMBRES_IND[k] for k, x in enumerate(cal["votos"][i]) if x == d]
+    riesgo = ATR_STOP * a
+    stop, obj = p - d * riesgo, p + d * RR * riesgo
+    votos = cal["votos"][i]
+    n_ok = sum(1 for x in votos if x == d)
+    barra = "".join("✅" if x == d else "⬜" for x in votos)
+    faltan = [NOMBRES_IND[k] for k, x in enumerate(votos) if x != d]
+    fuerza = "🔥 muy fuerte" if n_ok == N_IND else "👍 fuerte" if n_ok >= N_IND - 1 else "🤏 media"
+    base = simbolo.replace("USDT", "")
     pn, top = puntaje_noticias(noticias, simbolo)
-    prox = proximos(eventos, 12)
-    txt = (f"{'🟢 LONG' if d == 1 else '🔴 SHORT'} {simbolo} [{tf}]\n"
-           f"Precio {fmt(p)} | RSI {cal['rsi'][i]:.0f} | ADX {cal['adx'][i]:.0f}\n"
-           f"Confluencia {len(ok)}/{N_IND}: {', '.join(ok)}\n"
-           f"Stop {fmt(stop)} ({(stop / p - 1) * 100:+.1f}%) | Objetivo {fmt(obj)} ({(obj / p - 1) * 100:+.1f}%) | RR {RR}\n"
-           f"Noticias: {pn:+.1f}" + (f" - {top[:90]}" if top else "") + "\n")
+    ntxt = "positivas 📈" if pn >= 2 else "negativas 📉" if pn <= -2 else "neutras"
+    titulo = "🟢 POSIBLE COMPRA" if d == 1 else "🔴 POSIBLE VENTA (short)"
+    L = [f"{titulo} · {base} · velas de {tf}", f"🕒 {datetime.now(AR).strftime('%d/%m %H:%M')} (hora Argentina)", "",
+         f"{TIPO_OP.get(tf, ('', ''))[0]} · duracion tipica: {TIPO_OP.get(tf, ('', ''))[1]}", "",
+         f"💵 Precio ahora: {fmt(p)}",
+         f"🛑 Stop: {fmt(stop)} ({(stop / p - 1) * 100:+.1f}%). Si llega ahi, la idea fallo.",
+         f"🎯 Objetivo: {fmt(obj)} ({(obj / p - 1) * 100:+.1f}%)",
+         f"⚖️ Arriesgas {abs(stop / p - 1) * 100:.1f}% para ganar {abs(obj / p - 1) * 100:.1f}%", "",
+         f"📊 Fuerza de la senal: {fuerza} ({n_ok}/{N_IND})", barra]
+    if score is not None:
+        L.append(f"⭐ Calidad de la senal: {score}/100")
+    if faltan:
+        L.append("No coinciden: " + ", ".join(faltan))
+    L += ["", f"📰 Noticias: {ntxt}"]
+    if top:
+        L.append(f"   “{top[:90]}”")
     if fng:
-        txt += f"Fear&Greed: {fng[0]} ({fng[1]})\n"
+        L.append(f"🌡️ Animo del mercado: {FNG_ES.get(fng[1], fng[1])} ({fng[0]}/100)")
+    _, ses_nombre, ap = sesion_mercado()
+    L.append(f"🌍 Mercados: {ses_nombre}")
+    if ap:
+        L.append("⚠️ Recien abrio un mercado: puede haber movimientos bruscos.")
+    prox = proximos(eventos, 12)
     if prox:
         e = prox[0]
-        txt += f"Proximo evento: {e['pais']} {e['titulo']} {e['t'].astimezone().strftime('%a %H:%M')}\n"
-    return txt + "Alerta tecnica, no recomendacion."
+        L.append(f"⚠️ Evento: {e['pais']} {e['titulo']} {e['t'].astimezone(AR).strftime('%d/%m %H:%M')}")
+    else:
+        L.append("✅ Sin eventos economicos importantes en las proximas 12 h")
+    if d == -1:
+        L.append("ℹ️ Vender en corto solo se puede en futuros (apalancado = mas riesgo).")
+    L += ["", "Alerta tecnica, no es una recomendacion. Vos decidis cuanto arriesgar."]
+    return "\n".join(L)
 
 
 def telegram(texto):
@@ -637,7 +792,7 @@ def actualizar_simbolos():
     return base
 
 
-def escanear(vistos, detalle=False, max_edad_min=None):
+def escanear(vistos, detalle=False, max_edad_min=None, candidatos=None):
     cacheado("simbolos", 86400, actualizar_simbolos)
     eventos =cacheado("calendario", 1800, cargar_calendario)
     noticias = cacheado("noticias", 600, cargar_noticias)
@@ -680,7 +835,11 @@ def escanear(vistos, detalle=False, max_edad_min=None):
                     if bloqueo:
                         print(f"{hora} {s} {tf} {'LONG' if d == 1 else 'SHORT'} bloqueado: {bloqueo}")
                         continue
-                    msg = armar(s, tf, d, velas, cal, eventos, noticias, fng)
+                    sc = puntaje_calidad(s, tf, d, velas, cal, noticias)
+                    msg = armar(s, tf, d, velas, cal, eventos, noticias, fng, sc)
+                    if candidatos is not None:
+                        candidatos.append({"score": sc, "sym": s, "tf": tf, "d": d, "msg": msg})
+                        continue
                     print("\a" + hora + "\n" + msg + "\n")
                     telegram(msg)
         except Exception as e:
@@ -752,6 +911,34 @@ def selftest():
     with contextlib.redirect_stdout(Tee(buf)):
         print("hola tee")
     assert "hola tee" in buf.getvalue()
+    fake = [("ADAUSDT", "30m", 7, 1.5, 2.0, {}, {"n": 44, "win": 45.0, "exp": 0.04, "pf": 1.08, "tot": 2.0}),
+            ("BTCUSDT", "15m", 8, 2.0, 1.5, {}, {"n": 30, "win": 30.0, "exp": -0.2, "pf": 0.7, "tot": -6.0})]
+    t = texto_resumen(fake)
+    assert "RESUMEN SIMPLE" in t and "VEREDICTO" in t and "ADA 30m" in t
+    assert semaforo({"n": 40, "exp": 0.2, "pf": 1.5}) == "🟢" and semaforo({"n": 5, "exp": 0.3, "pf": 3}) == "⚪"
+    # horarios de mercado (diciembre: Londres = UTC, Nueva York = UTC-5)
+    assert sesion_mercado(datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc))[0] == 10     # miercoles, Londres+NY
+    assert sesion_mercado(datetime(2026, 12, 5, 5, 0, tzinfo=timezone.utc))[0] == 0       # sabado
+    assert sesion_mercado(datetime(2026, 12, 7, 14, 35, tzinfo=timezone.utc))[2] is True  # 5 min tras apertura NY
+    assert sesion_mercado(datetime(2026, 12, 7, 8, 5, tzinfo=timezone.utc))[2] is True    # 5 min tras apertura Londres
+    assert sesion_mercado(datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc))[2] is False
+    sc_mejor = puntaje_calidad("SOLUSDT", "30m", 1, sube, cs, [], datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc))
+    sc_finde = puntaje_calidad("SOLUSDT", "30m", 1, sube, cs, [], datetime(2026, 12, 5, 5, 0, tzinfo=timezone.utc))
+    assert 0 <= sc_finde < sc_mejor <= 100, (sc_finde, sc_mejor)
+    # limite por hora y pausa por moneda
+    est = {}
+    cc = [{"score": x, "sym": n, "tf": "15m", "d": 1, "msg": f"m{n}"} for x, n in ((90, "A"), (85, "B"), (80, "C"), (50, "D"))]
+    t0 = 1_800_000_000.0
+    env = procesar_candidatos(cc, est, t0)
+    assert [c["sym"] for c in env] == ["A", "B", "C"], env
+    assert procesar_candidatos([cc[2]], est, t0 + 600) == []                       # presupuesto de la hora agotado
+    env2 = procesar_candidatos([dict(cc[0]), {"score": 88, "sym": "E", "tf": "30m", "d": -1, "msg": "mE"}], est, t0 + 3700)  # A en pausa, E sale
+    assert [c["sym"] for c in env2] == ["E"], env2
+    msg = armar("SOLUSDT", "15m", 1, sube, cs, [], [], (9, "Extreme Fear"), 82)
+    assert "POSIBLE COMPRA" in msg and "SOL" in msg and "Stop" in msg and "Objetivo" in msg and "miedo extremo" in msg
+    msg2 = armar("ADAUSDT", "30m", -1, baja, cb, [], [], None)
+    assert "POSIBLE VENTA" in msg2 and "futuros" in msg2
+    print(msg)
     print("selftest OK")
 
 
@@ -787,20 +974,38 @@ ESTADO_ARCHIVO = "estado.json"
 VENTANA_MIN = 60     # en modo --ciclo, solo avisa senales de velas cerradas hace menos de 60 min
 
 
-def ciclo():
-    """Una sola pasada (para correr cada 15 min en la nube). Recuerda lo ya avisado en estado.json."""
-    vistos = set()
+def cargar_estado():
     try:
         with open(ESTADO_ARCHIVO) as fh:
-            for k in json.load(fh):
-                p = k.split("|")
-                vistos.add((p[0], p[1], int(p[2]), int(p[3])))
+            datos = json.load(fh)
     except Exception:
-        pass
-    escanear(vistos, max_edad_min=VENTANA_MIN)
+        datos = {}
+    if isinstance(datos, list):          # formato viejo
+        datos = {"vistos": datos}
+    vistos = set()
+    for k in datos.get("vistos", []):
+        try:
+            p = k.split("|")
+            vistos.add((p[0], p[1], int(p[2]), int(p[3])))
+        except Exception:
+            pass
+    return vistos, datos
+
+
+def guardar_estado(vistos, est):
     corte = (time.time() - 3 * 86400) * 1000
+    est["vistos"] = sorted(f"{s}|{tf}|{d}|{t}" for s, tf, d, t in vistos if t > corte)
     with open(ESTADO_ARCHIVO, "w") as fh:
-        json.dump(sorted(f"{s}|{tf}|{d}|{t}" for s, tf, d, t in vistos if t > corte), fh)
+        json.dump(est, fh)
+
+
+def ciclo():
+    """Una sola pasada (para correr cada 15 min en la nube). Recuerda lo avisado en estado.json."""
+    vistos, est = cargar_estado()
+    cands = []
+    escanear(vistos, max_edad_min=VENTANA_MIN, candidatos=cands)
+    procesar_candidatos(cands, est)
+    guardar_estado(vistos, est)
 
 
 if __name__ == "__main__":
@@ -826,6 +1031,9 @@ if __name__ == "__main__":
         print(f"Vigilando {len(SIMBOLOS)} monedas ({', '.join(s.replace('USDT', '') for s in SIMBOLOS)}) en "
               f"{', '.join(TEMPORALIDADES)} (votos >= {VOTOS_MIN}/{N_IND}). Ctrl+C para salir.")
         telegram("✅ Crypto Alertas PRO iniciado")
+        est = {}
         while True:
-            escanear(vistos)
+            cands = []
+            escanear(vistos, candidatos=cands)
+            procesar_candidatos(cands, est)
             time.sleep(CADA_SEGUNDOS)
