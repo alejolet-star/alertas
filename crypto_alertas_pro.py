@@ -43,7 +43,9 @@ TOP_N = 20               # cuantas de las mas operadas (USDT) se agregan a tu li
 SIMBOLOS_EXTRA = ["XRPUSDT", "DOGEUSDT", "AVAXUSDT", "TRXUSDT", "DOTUSDT", "TONUSDT", "NEARUSDT", "SUIUSDT",
                   "AAVEUSDT", "UNIUSDT", "ATOMUSDT", "INJUSDT", "ARBUSDT", "OPUSDT", "APTUSDT"]  # si falla la API
 STABLES = {"USDC", "FDUSD", "TUSD", "USDP", "DAI", "EUR", "AEUR", "USDE", "PYUSD", "XUSD", "BUSD", "USD1",
-           "WBTC", "WBETH", "BFUSD", "EURI", "USDT"}
+           "WBTC", "WBETH", "BFUSD", "EURI", "USDT", "RLUSD", "U", "USDG", "USDS", "USD0", "USDD", "FRAX",
+           "LUSD", "GUSD", "USDX", "PAXG", "XAUT", "USDSB", "AUSD", "SUSDE", "BUIDL", "USTC"}
+MIN_STOP_PCT = 0.003     # ignora senales cuyo stop sea < 0.3% del precio (las comisiones se lo comen; filtra stablecoins)
 SIMBOLOS = list(SIMBOLOS_BASE)
 TEMPORALIDADES = ["15m", "30m", "4h"]
 VOTOS_MIN = 8            # cuantos de los 10 indicadores deben coincidir (10 = todos; 7 = mas senales)
@@ -316,7 +318,7 @@ def simular(velas, cal, sesgo, i0, i1, votos_min, rr, atr_m, short=True):
             continue
         entrada = velas[i + 1]["o"]
         riesgo = atr_m * cal["atr"][i]
-        if riesgo <= 0:
+        if riesgo <= 0 or riesgo / entrada < MIN_STOP_PCT:
             i += 1
             continue
         stop, obj = entrada - d * riesgo, entrada + d * rr * riesgo
@@ -553,6 +555,8 @@ def evaluar(simbolo, tf, velas, cal, ses_ult, eventos, noticias):
     """Devuelve lista de (direccion, motivo_bloqueo_o_None) para la ultima vela cerrada."""
     i = len(velas) - 1
     res = []
+    if cal["atr"][i] * ATR_STOP / velas[i]["c"] < MIN_STOP_PCT:
+        return res       # movimiento demasiado chico (stablecoin o mercado muerto): no vale la pena
     for d, serie in ((1, cal["longv"]), (-1, cal["shortv"])):
         if d == -1 and not USAR_SHORT:
             continue
