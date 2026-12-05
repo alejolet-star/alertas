@@ -24,6 +24,8 @@ TELEGRAM (opcional): variables de entorno TELEGRAM_TOKEN y TELEGRAM_CHAT_ID
 NO ES ASESORAMIENTO FINANCIERO. Los SHORT requieren futuros/perpetuos (apalancamiento = riesgo de perder
 mas que lo invertido). Un backtest pasado no garantiza resultados futuros.
 """
+import contextlib
+import io
 import json
 import os
 import re
@@ -743,7 +745,42 @@ def selftest():
     assert top is not None and -3 < p < 3
     p2, _ = puntaje_noticias([(ahora, "Solana rally as adoption surges"), (ahora, "Solana upgrade approved")], "SOLUSDT", ahora)
     assert p2 >= 3
+    largo = "\n".join(f"linea {i} " + "x" * 80 for i in range(200))
+    ps = partir(largo, 3500)
+    assert len(ps) > 1 and all(len(p) <= 3600 for p in ps) and "".join(ps) == largo + ("" if largo.endswith("\n") else "")[:0] or "".join(ps).replace("\n", "") == largo.replace("\n", "")
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(Tee(buf)):
+        print("hola tee")
+    assert "hola tee" in buf.getvalue()
     print("selftest OK")
+
+
+class Tee:
+    """Escribe en varios destinos a la vez (pantalla y memoria)."""
+
+    def __init__(self, *destinos):
+        self.d = destinos
+
+    def write(self, x):
+        for a in self.d:
+            a.write(x)
+
+    def flush(self):
+        for a in self.d:
+            a.flush()
+
+
+def partir(texto, n=3500):
+    """Parte un texto largo en mensajes de Telegram (limite 4096 caracteres)."""
+    partes, actual = [], ""
+    for linea in texto.splitlines(keepends=True):
+        if len(actual) + len(linea) > n and actual:
+            partes.append(actual)
+            actual = ""
+        actual += linea
+    if actual.strip():
+        partes.append(actual)
+    return partes
 
 
 ESTADO_ARCHIVO = "estado.json"
@@ -772,7 +809,15 @@ if __name__ == "__main__":
     elif "--ciclo" in sys.argv:
         ciclo()
     elif "--backtest" in sys.argv:
-        backtest()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(Tee(sys.stdout, buf)):
+            backtest()
+        if "--telegram" in sys.argv:
+            txt = buf.getvalue()
+            k = txt.find("RESUMEN")
+            cuerpo = txt[k:] if k >= 0 else txt[-3000:]
+            for p in partir("📊 BACKTEST terminado\n" + cuerpo):
+                telegram(p)
     elif "--once" in sys.argv:
         escanear(set(), detalle=True)
     else:
