@@ -829,6 +829,41 @@ def telegram(texto):
 PROX = {}
 
 
+def resumen_escaneo(stats, cands, umbral):
+    """Texto corto para el celular: que reviso el bot y que tan cerca estuvo de avisar."""
+    filas = stats["filas"]
+    nom = {1: "alcista", -1: "bajista", 0: "mixta", None: "-"}
+    L = ["🔎 Resumen del bot", f"🕒 {datetime.now(AR).strftime('%d/%m %H:%M')} (hora Argentina)", ""]
+    if not filas:
+        L.append("⚠️ No pude revisar ninguna moneda (sin datos de Binance).")
+    else:
+        L.append(f"✅ Revise {len(set(f[0] for f in filas))} monedas y {len(filas)} graficos.")
+    L.append("₿ Bitcoin (1h): " + {1: "alcista", -1: "bajista", 0: "mixto"}.get(BTC_ESTADO[0], "mixto"))
+    L.append("🌍 Mercados: " + sesion_mercado()[1])
+    L.append(f"🎯 Se exige calidad {umbral}/100 y {VOTOS_MIN} de {N_IND} indicadores.")
+    L.append("")
+    if cands:
+        L.append("Senales detectadas, ordenadas por calidad:")
+        for c in sorted(cands, key=lambda c: -c["score"])[:4]:
+            L.append(f"• {c['sym'].replace('USDT', '')} {c['tf']} {'COMPRA' if c['d'] == 1 else 'VENTA'}: {c['score']}/100"
+                     + (" ✅ enviada" if c["score"] >= umbral else " (no llego al minimo)"))
+    else:
+        L.append("Senales nuevas detectadas: ninguna.")
+    if stats["bloqueos"]:
+        L.append("Bloqueadas por filtros: " + ", ".join(f"{k} ({v})" for k, v in stats["bloqueos"].items()))
+    cerca = sorted(filas, key=lambda f: -max(f[2], f[3]))[:5]
+    if cerca:
+        L.append("")
+        L.append("Mas cerca de avisar (indicadores a favor):")
+        for sym, tf, lv, sv, ses in cerca:
+            d = "COMPRA" if lv >= sv else "VENTA"
+            L.append(f"• {sym.replace('USDT', '')} {tf}: {max(lv, sv)}/{N_IND} para {d} (tendencia 4h {nom.get(ses, '-')})")
+    if stats["errores"]:
+        L.append("")
+        L.append(f"⚠️ Errores en {len(stats['errores'])} monedas, por ejemplo: {stats['errores'][0][:80]}")
+    return "\n".join(L)
+
+
 def actualizar_simbolos():
     """Tu lista base + las TOP_N monedas USDT con mas volumen en 24h (edita SIMBOLOS en el lugar)."""
     base = list(SIMBOLOS_BASE)
@@ -849,7 +884,7 @@ def actualizar_simbolos():
     return base
 
 
-def escanear(vistos, detalle=False, max_edad_min=None, candidatos=None):
+def escanear(vistos, detalle=False, max_edad_min=None, candidatos=None, stats=None):
     cacheado("simbolos", 86400, actualizar_simbolos)
     eventos =cacheado("calendario", 1800, cargar_calendario)
     noticias = cacheado("noticias", 600, cargar_noticias)
@@ -878,6 +913,8 @@ def escanear(vistos, detalle=False, max_edad_min=None, candidatos=None):
                 cal = calcular(velas)
                 ses = alinear_sesgo(velas, htf, tf)[-1]
                 i = len(velas) - 1
+                if stats is not None:
+                    stats["filas"].append((s, tf, cal["longv"][i], cal["shortv"][i], ses))
                 if detalle:
                     pn, top = puntaje_noticias(noticias, s)
                     sx = {1: "alcista", -1: "bajista", 0: "mixta", None: "-"}[ses]
@@ -893,6 +930,9 @@ def escanear(vistos, detalle=False, max_edad_min=None, candidatos=None):
                     hora = datetime.now().strftime("%H:%M:%S")
                     if bloqueo:
                         print(f"{hora} {s} {tf} {'LONG' if d == 1 else 'SHORT'} bloqueado: {bloqueo}")
+                        if stats is not None:
+                            m = bloqueo.split(" (")[0] if not bloqueo.startswith("evento") else "evento economico cerca"
+                            stats["bloqueos"][m] = stats["bloqueos"].get(m, 0) + 1
                         continue
                     sc = puntaje_calidad(s, tf, d, velas, cal, noticias)
                     msg = armar(s, tf, d, velas, cal, eventos, noticias, fng, sc)
@@ -903,6 +943,8 @@ def escanear(vistos, detalle=False, max_edad_min=None, candidatos=None):
                     telegram(msg)
         except Exception as e:
             print(f"{s}: error ({e})")
+            if stats is not None:
+                stats["errores"].append(f"{s}: {e}")
 
 
 # --------------------------------- SELFTEST ----------------------------------
@@ -995,6 +1037,9 @@ def selftest():
     assert procesar_candidatos([cc[2]], est, t0 + 600) == []                       # presupuesto de la hora agotado
     env2 = procesar_candidatos([dict(cc[0]), {"score": 88, "sym": "E", "tf": "30m", "d": -1, "msg": "mE"}], est, t0 + 3700)  # A en pausa, E sale
     assert [c["sym"] for c in env2] == ["E"], env2
+    rs = resumen_escaneo({"filas": [("SOLUSDT", "30m", 6, 2, -1), ("ETHUSDT", "15m", 1, 7, 1)], "bloqueos": {"Bitcoin va en contra": 2},
+                          "errores": ["XRPUSDT: boom"]}, [{"score": 70, "sym": "SOLUSDT", "tf": "30m", "d": 1}], 75)
+    assert "Resumen del bot" in rs and "SOL 30m" in rs and "Bitcoin va en contra" in rs and "XRPUSDT" in rs, rs
     msg = armar("SOLUSDT", "15m", 1, sube, cs, [], [], (9, "Extreme Fear"), 82)
     assert "POSIBLE COMPRA" in msg and "SOL" in msg and "Stop" in msg and "Objetivo" in msg and "miedo extremo" in msg
     msg2 = armar("ADAUSDT", "30m", -1, baja, cb, [], [], None)
@@ -1064,8 +1109,16 @@ def ciclo():
     """Una sola pasada (para correr cada 15 min en la nube). Recuerda lo avisado en estado.json."""
     vistos, est = cargar_estado()
     cands = []
-    escanear(vistos, max_edad_min=VENTANA_MIN, candidatos=cands)
+    stats = {"filas": [], "bloqueos": {}, "errores": []}
+    escanear(vistos, max_edad_min=VENTANA_MIN, candidatos=cands, stats=stats)
     procesar_candidatos(cands, est)
+    ahora = time.time()
+    manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+    diario = datetime.now(timezone.utc).hour == 2 and ahora - est.get("ult_resumen", 0) > 20 * 3600
+    if manual or diario:
+        finde = datetime.now(timezone.utc).weekday() >= 5
+        telegram(resumen_escaneo(stats, cands, MIN_CALIDAD_FINDE if finde else MIN_CALIDAD))
+        est["ult_resumen"] = ahora
     guardar_estado(vistos, est)
 
 
