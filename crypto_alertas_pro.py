@@ -54,7 +54,7 @@ SIMBOLOS = list(SIMBOLOS_BASE)
 TEMPORALIDADES = ["15m", "30m", "4h"]
 VOTOS_MIN = 8            # cuantos de los 10 indicadores deben coincidir (10 = todos; 7 = mas senales)
 RR = 2.0                 # objetivo = RR veces el riesgo
-ATR_STOP = 1.5           # stop = ATR_STOP * ATR desde la entrada
+ATR_STOP = 2.0          # stop a 2 veces el ATR (mas lejos = menos stops por ruido)
 USAR_SHORT = True
 FILTRO_4H = True         # exige tendencia mayor 4h a favor (para 15m y 30m)
 CADA_SEGUNDOS = 60
@@ -63,7 +63,7 @@ MIN_CALIDAD_FINDE = 85   # los fines de semana (poca liquidez) se exige mas
 OBJ_MIN_PROB = 0.30      # el objetivo tiene que haberse alcanzado en al menos 30% de los casos recientes
 MIN_CALIDAD = 75         # puntaje minimo (0-100): si nada lo supera, no llega nada
 CAPITAL = 100.0          # tu capital en USDT (solo para calcular el tamano de la posicion)
-RIESGO_PCT = 1.0         # % del capital que arriesgas por operacion
+RIESGO_PCT = 0.5         # % del capital que arriesgas por operacion
 LEV_MAX = 3              # apalancamiento maximo sugerido
 MARGEN_MAX_PCT = 25      # % maximo del capital como margen en una sola operacion
 COOLDOWN_H = 4           # no repite la misma moneda y direccion durante estas horas
@@ -700,7 +700,7 @@ TIPO_OP = {"15m": ("⚡ SCALPING", "minutos a 2-3 horas. Cerrala hoy mismo"),
 PESO_TF = {"15m": 3, "30m": 6, "1h": 8, "4h": 10}
 
 
-def puntaje_calidad(simbolo, tf, d, velas, cal, noticias, ahora=None):
+def puntaje_calidad(simbolo, tf, d, velas, cal, noticias, ahora=None, fng=None):
     """Calidad de la senal de 0 a 100: votos 35, fuerza ADX 15, temporalidad 10, noticias 10, stop razonable 10,
     volumen 10, horario de mercados 10 (menos 10 si es la apertura de Londres, Nueva York o Tokio)."""
     i = len(velas) - 1
@@ -717,6 +717,8 @@ def puntaje_calidad(simbolo, tf, d, velas, cal, noticias, ahora=None):
     pts += 10 * min(vr, 2) / 2
     ses, _, ap = sesion_mercado(ahora)
     pts += ses - (10 if ap else 0)
+    if fng and ((d == -1 and fng[0] <= 15) or (d == 1 and fng[0] >= 85)):
+        pts -= 10            # vender con miedo extremo / comprar con euforia extrema: riesgo de rebote brusco
     return int(round(max(0, min(100, pts))))
 
 
@@ -765,6 +767,19 @@ def tamano_posicion(stop_frac):
             f"(posicion de {nocional:.0f} USDT). Si toca el stop perdes ~{perdida:.2f} USDT.")
 
 
+def frescura(velas, tf, p, riesgo):
+    """Aviso de que la senal se calculo al cerrar la vela: puede tener minutos de antiguedad."""
+    try:
+        edad = (time.time() * 1000 - (velas[-1]["t"] + TF_MS[tf])) / 60000
+    except Exception:
+        return []
+    if not 0 <= edad <= 180:
+        return []
+    lo, hi = p - 0.25 * riesgo, p + 0.25 * riesgo
+    return [f"⏱️ Senal de hace ~{int(edad)} min. Mira el precio antes de entrar: solo vale si sigue entre {fmt(lo)} y {fmt(hi)}.",
+            "👉 Poné el stop apenas entres.", ""]
+
+
 def armar(simbolo, tf, d, velas, cal, eventos, noticias, fng, score=None):
     """Mensaje facil de leer: que, cuanto arriesgas, cuanto podes ganar y que tan fuerte es la senal."""
     i = len(velas) - 1
@@ -787,6 +802,7 @@ def armar(simbolo, tf, d, velas, cal, eventos, noticias, fng, score=None):
          f"🎯 Objetivo: {fmt(obj)} ({(obj / p - 1) * 100:+.1f}%)",
          f"⚖️ Arriesgas {abs(stop / p - 1) * 100:.1f}% para ganar {abs(obj / p - 1) * 100:.1f}%", "",
          tamano_posicion(abs(stop / p - 1)), "",
+         *frescura(velas, tf, p, riesgo),
          f"📊 Fuerza de la senal: {fuerza} ({n_ok}/{N_IND})", barra]
     if score is not None:
         L.append(f"⭐ Calidad de la senal: {score}/100")
@@ -803,6 +819,8 @@ def armar(simbolo, tf, d, velas, cal, eventos, noticias, fng, score=None):
     L.append(f"🌍 Mercados: {ses_nombre}")
     if ap:
         L.append("⚠️ Recien abrio un mercado: puede haber movimientos bruscos.")
+    if fng and ((d == -1 and fng[0] <= 15) or (d == 1 and fng[0] >= 85)):
+        L.append("⚠️ Animo extremo del mercado: ojo con rebotes bruscos en contra.")
     prox = proximos(eventos, 12)
     if prox:
         e = prox[0]
@@ -934,7 +952,7 @@ def escanear(vistos, detalle=False, max_edad_min=None, candidatos=None, stats=No
                             m = bloqueo.split(" (")[0] if not bloqueo.startswith("evento") else "evento economico cerca"
                             stats["bloqueos"][m] = stats["bloqueos"].get(m, 0) + 1
                         continue
-                    sc = puntaje_calidad(s, tf, d, velas, cal, noticias)
+                    sc = puntaje_calidad(s, tf, d, velas, cal, noticias, fng=fng)
                     msg = armar(s, tf, d, velas, cal, eventos, noticias, fng, sc)
                     if candidatos is not None:
                         candidatos.append({"score": sc, "sym": s, "tf": tf, "d": d, "msg": msg})
@@ -1040,6 +1058,10 @@ def selftest():
     rs = resumen_escaneo({"filas": [("SOLUSDT", "30m", 6, 2, -1), ("ETHUSDT", "15m", 1, 7, 1)], "bloqueos": {"Bitcoin va en contra": 2},
                           "errores": ["XRPUSDT: boom"]}, [{"score": 70, "sym": "SOLUSDT", "tf": "30m", "d": 1}], 75)
     assert "Resumen del bot" in rs and "SOL 30m" in rs and "Bitcoin va en contra" in rs and "XRPUSDT" in rs, rs
+    assert puntaje_calidad("SOLUSDT", "30m", -1, baja, cb, [], datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc), (6, "Extreme Fear")) <= \
+        puntaje_calidad("SOLUSDT", "30m", -1, baja, cb, [], datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc), (50, "Neutral"))
+    vf = [dict(x, t=int(time.time() * 1000) // 900000 * 900000 - 900000 * (len(sube) - k)) for k, x in enumerate(sube)]
+    assert "Senal de hace" in "\n".join(frescura(vf, "15m", 100.0, 1.0))
     msg = armar("SOLUSDT", "15m", 1, sube, cs, [], [], (9, "Extreme Fear"), 82)
     assert "POSIBLE COMPRA" in msg and "SOL" in msg and "Stop" in msg and "Objetivo" in msg and "miedo extremo" in msg
     msg2 = armar("ADAUSDT", "30m", -1, baja, cb, [], [], None)
