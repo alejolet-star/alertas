@@ -60,6 +60,8 @@ FILTRO_4H = True         # exige tendencia mayor 4h a favor (para 15m y 30m)
 CADA_SEGUNDOS = 60
 MAX_POR_HORA = 4         # tope de seguridad (no es objetivo): salen solo las que superan MIN_CALIDAD
 MIN_CALIDAD_FINDE = 85   # los fines de semana (poca liquidez) se exige mas
+BTC_IMPULSO_1H = 1.2      # si Bitcoin se mueve mas de este % en 1 hora, el bot se pausa
+BTC_IMPULSO_VELA = 0.7   # o mas de este % en una sola vela de 15m
 OBJ_MIN_PROB = 0.30      # el objetivo tiene que haberse alcanzado en al menos 30% de los casos recientes
 MIN_CALIDAD = 75         # puntaje minimo (0-100): si nada lo supera, no llega nada
 CAPITAL = 100.0          # tu capital en USDT (solo para calcular el tamano de la posicion)
@@ -93,7 +95,7 @@ FEEDS = ["https://www.coindesk.com/arc/outboundfeeds/rss/",
 CALENDARIO_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 # ==============================================================================
 
-TF_MS = {"15m": 900000, "30m": 1800000, "1h": 3600000, "4h": 14400000}
+TF_MS = {"15m": 900000, "30m": 1800000, "1h": 3600000, "4h": 14400000, "1d": 86400000}
 WARM = 100
 UA = {"User-Agent": "Mozilla/5.0 (crypto-alertas)"}
 try:
@@ -602,6 +604,7 @@ def fear_greed():
 # --------------------------------- ALERTAS -----------------------------------
 HORIZ_BARS = {"15m": 12, "30m": 24, "1h": 24, "4h": 18}
 BTC_ESTADO = [0]
+BTC_IMPULSO = [0]
 
 
 def objetivo_realista(velas, d, dist, horizonte, hist=300):
@@ -619,8 +622,27 @@ def objetivo_realista(velas, d, dist, horizonte, hist=300):
 
 
 def tendencia_btc():
-    """Tendencia de Bitcoin en 1h: +1 alcista, -1 bajista, 0 mixta. Las demas monedas lo siguen mucho."""
+    """(tendencia 1h, impulso). Tendencia: +1 alcista, -1 bajista, 0 mixta. Impulso: +1/-1 si Bitcoin se esta
+    moviendo bruscamente (sube o baja rapido), 0 si esta tranquilo. Las demas monedas lo siguen mucho."""
     v = bajar_velas("BTCUSDT", "1h", 120)
+    if len(v) < 60:
+        return 0, 0
+    c = [x["c"] for x in v]
+    e20, e50 = ema(c, 20), ema(c, 50)
+    tend = 1 if (c[-1] > e50[-1] and e20[-1] > e50[-1]) else -1 if (c[-1] < e50[-1] and e20[-1] < e50[-1]) else 0
+    imp = 0
+    q = bajar_velas("BTCUSDT", "15m", 12)
+    if len(q) >= 6:
+        r1h = (q[-1]["c"] / q[-5]["o"] - 1) * 100          # ultima hora (4 velas)
+        r1v = max(((x["c"] / x["o"] - 1) * 100 for x in q[-4:]), key=abs)   # la vela mas brusca de la ultima hora
+        if abs(r1h) >= BTC_IMPULSO_1H or abs(r1v) >= BTC_IMPULSO_VELA:
+            imp = 1 if (r1h if abs(r1h) >= abs(r1v) else r1v) > 0 else -1
+    return tend, imp
+
+
+def tendencia_diaria(simbolo):
+    """Tendencia del grafico diario: +1 alcista, -1 bajista, 0 mixta (EMA20 y EMA50)."""
+    v = bajar_velas(simbolo, "1d", 120)
     if len(v) < 60:
         return 0
     c = [x["c"] for x in v]
@@ -628,7 +650,7 @@ def tendencia_btc():
     return 1 if (c[-1] > e50[-1] and e20[-1] > e50[-1]) else -1 if (c[-1] < e50[-1] and e20[-1] < e50[-1]) else 0
 
 
-def evaluar(simbolo, tf, velas, cal, ses_ult, eventos, noticias, btc=0):
+def evaluar(simbolo, tf, velas, cal, ses_ult, eventos, noticias, btc=0, imp=0):
     """Devuelve lista de (direccion, motivo_bloqueo_o_None) para la ultima vela cerrada."""
     i = len(velas) - 1
     res = []
@@ -648,6 +670,9 @@ def evaluar(simbolo, tf, velas, cal, ses_ult, eventos, noticias, btc=0):
             p, _ = puntaje_noticias(noticias, simbolo)
             if (d == 1 and p <= -VETO_NOTICIAS) or (d == -1 and p >= VETO_NOTICIAS):
                 res.append((d, f"noticias en contra (puntaje {p:+.1f})"))
+                continue
+            if imp:
+                res.append((d, "Bitcoin en movimiento brusco (espero que se calme)"))
                 continue
             if simbolo != "BTCUSDT" and btc == -d:
                 res.append((d, "Bitcoin va en contra (1h)"))
@@ -674,7 +699,7 @@ def sesion_mercado(ahora=None):
             return False, False
         ini = t.replace(hour=h1, minute=m1, second=0, microsecond=0)
         fin = t.replace(hour=h2, minute=m2, second=0, microsecond=0)
-        return ini <= t < fin, ini <= t < ini + timedelta(minutes=15)
+        return ini <= t < fin, ini <= t < ini + timedelta(minutes=30)
 
     lon, a1 = abierto(TZ_LON, 8, 0, 16, 30)
     ny, a2 = abierto(TZ_NY, 9, 30, 16, 0)
@@ -700,7 +725,7 @@ TIPO_OP = {"15m": ("⚡ SCALPING", "minutos a 2-3 horas. Cerrala hoy mismo"),
 PESO_TF = {"15m": 3, "30m": 6, "1h": 8, "4h": 10}
 
 
-def puntaje_calidad(simbolo, tf, d, velas, cal, noticias, ahora=None, fng=None):
+def puntaje_calidad(simbolo, tf, d, velas, cal, noticias, ahora=None, fng=None, diario=0):
     """Calidad de la senal de 0 a 100: votos 35, fuerza ADX 15, temporalidad 10, noticias 10, stop razonable 10,
     volumen 10, horario de mercados 10 (menos 10 si es la apertura de Londres, Nueva York o Tokio)."""
     i = len(velas) - 1
@@ -717,6 +742,8 @@ def puntaje_calidad(simbolo, tf, d, velas, cal, noticias, ahora=None, fng=None):
     pts += 10 * min(vr, 2) / 2
     ses, _, ap = sesion_mercado(ahora)
     pts += ses - (10 if ap else 0)
+    if diario == -d:
+        pts -= 15            # va contra la tendencia del grafico diario
     if fng and ((d == -1 and fng[0] <= 15) or (d == 1 and fng[0] >= 85)):
         pts -= 10            # vender con miedo extremo / comprar con euforia extrema: riesgo de rebote brusco
     return int(round(max(0, min(100, pts))))
@@ -780,7 +807,7 @@ def frescura(velas, tf, p, riesgo):
             "👉 Poné el stop apenas entres.", ""]
 
 
-def armar(simbolo, tf, d, velas, cal, eventos, noticias, fng, score=None):
+def armar(simbolo, tf, d, velas, cal, eventos, noticias, fng, score=None, diario=0):
     """Mensaje facil de leer: que, cuanto arriesgas, cuanto podes ganar y que tan fuerte es la senal."""
     i = len(velas) - 1
     p, a = velas[i]["c"], cal["atr"][i]
@@ -813,6 +840,7 @@ def armar(simbolo, tf, d, velas, cal, eventos, noticias, fng, score=None):
         L.append(f"   “{top[:90]}”")
     if fng:
         L.append(f"🌡️ Animo del mercado: {FNG_ES.get(fng[1], fng[1])} ({fng[0]}/100)")
+    L.append("📆 Tendencia diaria: " + {1: "alcista", -1: "bajista", 0: "mixta"}[diario] + (" ⚠️ va en contra" if diario == -d else " 👍 a favor" if diario == d else ""))
     if simbolo != "BTCUSDT":
         L.append("₿ Bitcoin (1h): " + {1: "alcista, a favor 👍", -1: "bajista, a favor 👍", 0: "mixto"}.get(BTC_ESTADO[0] * d, "mixto"))
     _, ses_nombre, ap = sesion_mercado()
@@ -857,6 +885,8 @@ def resumen_escaneo(stats, cands, umbral):
     else:
         L.append(f"✅ Revise {len(set(f[0] for f in filas))} monedas y {len(filas)} graficos.")
     L.append("₿ Bitcoin (1h): " + {1: "alcista", -1: "bajista", 0: "mixto"}.get(BTC_ESTADO[0], "mixto"))
+    if BTC_IMPULSO[0]:
+        L.append("⏸️ PAUSA: Bitcoin se esta moviendo muy rapido. Espero a que se calme.")
     L.append("🌍 Mercados: " + sesion_mercado()[1])
     L.append(f"🎯 Se exige calidad {umbral}/100 y {VOTOS_MIN} de {N_IND} indicadores.")
     L.append("")
@@ -907,8 +937,8 @@ def escanear(vistos, detalle=False, max_edad_min=None, candidatos=None, stats=No
     eventos =cacheado("calendario", 1800, cargar_calendario)
     noticias = cacheado("noticias", 600, cargar_noticias)
     fng = cacheado("fng", 3600, fear_greed)
-    btc = cacheado("btc1h", 600, tendencia_btc) or 0
-    BTC_ESTADO[0] = btc
+    btc, imp = cacheado("btc1h", 600, tendencia_btc) or (0, 0)
+    BTC_ESTADO[0], BTC_IMPULSO[0] = btc, imp
     if detalle:
         print(f"Fear & Greed: {fng[0]} ({fng[1]})" if fng else "Fear & Greed: n/d")
         ev = evento_cerca(eventos)
@@ -919,6 +949,7 @@ def escanear(vistos, detalle=False, max_edad_min=None, candidatos=None, stats=No
     for s in SIMBOLOS:
         try:
             htf = cacheado(f"4h_{s}", 600, lambda s=s: sesgo_4h(bajar_velas(s, "4h", 400)))
+            diario = cacheado(f"1d_{s}", 3600, lambda s=s: tendencia_diaria(s)) or 0
             for tf in TEMPORALIDADES:
                 nxt = PROX.get((s, tf))
                 if not detalle and nxt and time.time() * 1000 < nxt:
@@ -938,7 +969,7 @@ def escanear(vistos, detalle=False, max_edad_min=None, candidatos=None, stats=No
                     sx = {1: "alcista", -1: "bajista", 0: "mixta", None: "-"}[ses]
                     print(f"{s:8} {tf:4} L{cal['longv'][i]}/{N_IND} S{cal['shortv'][i]}/{N_IND} 4h:{sx:8} RSI {cal['rsi'][i]:4.0f} "
                           f"ADX {cal['adx'][i]:3.0f} noticias {pn:+.1f}")
-                for d, bloqueo in evaluar(s, tf, velas, cal, ses, eventos, noticias, btc):
+                for d, bloqueo in evaluar(s, tf, velas, cal, ses, eventos, noticias, btc, imp):
                     if max_edad_min and time.time() * 1000 - (velas[-1]["t"] + TF_MS[tf]) > max_edad_min * 60000:
                         continue     # senal vieja (el script no corrio a tiempo): no avisa
                     clave =(s, tf, d, velas[-1]["t"])
@@ -952,8 +983,8 @@ def escanear(vistos, detalle=False, max_edad_min=None, candidatos=None, stats=No
                             m = bloqueo.split(" (")[0] if not bloqueo.startswith("evento") else "evento economico cerca"
                             stats["bloqueos"][m] = stats["bloqueos"].get(m, 0) + 1
                         continue
-                    sc = puntaje_calidad(s, tf, d, velas, cal, noticias, fng=fng)
-                    msg = armar(s, tf, d, velas, cal, eventos, noticias, fng, sc)
+                    sc = puntaje_calidad(s, tf, d, velas, cal, noticias, fng=fng, diario=diario)
+                    msg = armar(s, tf, d, velas, cal, eventos, noticias, fng, sc, diario)
                     if candidatos is not None:
                         candidatos.append({"score": sc, "sym": s, "tf": tf, "d": d, "msg": msg})
                         continue
