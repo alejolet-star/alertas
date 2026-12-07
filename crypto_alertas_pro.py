@@ -40,11 +40,11 @@ from email.utils import parsedate_to_datetime
 
 # ================================ CONFIGURACION ===============================
 SIMBOLOS_BASE = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "ADAUSDT", "LINKUSDT", "LTCUSDT", "BNBUSDT",
-                 "XRPUSDT", "DOGEUSDT", "AVAXUSDT", "TRXUSDT", "DOTUSDT", "TONUSDT", "NEARUSDT", "SUIUSDT",
+                 "XRPUSDT", "DOGEUSDT", "AVAXUSDT", "DOTUSDT", "TONUSDT", "NEARUSDT", "SUIUSDT",
                  "AAVEUSDT", "UNIUSDT", "ATOMUSDT", "INJUSDT", "ARBUSDT", "OPUSDT", "APTUSDT"]
 AUTO_TOP = False         # True = suma ademas las mas operadas de Binance (puede traer monedas raras)
 TOP_N = 20               # cuantas de las mas operadas (USDT) se agregan a tu lista base
-SIMBOLOS_EXTRA = ["XRPUSDT", "DOGEUSDT", "AVAXUSDT", "TRXUSDT", "DOTUSDT", "TONUSDT", "NEARUSDT", "SUIUSDT",
+SIMBOLOS_EXTRA = ["XRPUSDT", "DOGEUSDT", "AVAXUSDT", "DOTUSDT", "TONUSDT", "NEARUSDT", "SUIUSDT",
                   "AAVEUSDT", "UNIUSDT", "ATOMUSDT", "INJUSDT", "ARBUSDT", "OPUSDT", "APTUSDT"]  # si falla la API
 STABLES = {"USDC", "FDUSD", "TUSD", "USDP", "DAI", "EUR", "AEUR", "USDE", "PYUSD", "XUSD", "BUSD", "USD1",
            "WBTC", "WBETH", "BFUSD", "EURI", "USDT", "RLUSD", "U", "USDG", "USDS", "USD0", "USDD", "FRAX",
@@ -59,6 +59,8 @@ USAR_SHORT = True
 FILTRO_4H = True         # exige tendencia mayor 4h a favor (para 15m y 30m)
 CADA_SEGUNDOS = 60
 MAX_POR_HORA = 4         # tope de seguridad (no es objetivo): salen solo las que superan MIN_CALIDAD
+MIN_CALIDAD_FINDE = 85   # los fines de semana (poca liquidez) se exige mas
+OBJ_MIN_PROB = 0.30      # el objetivo tiene que haberse alcanzado en al menos 30% de los casos recientes
 MIN_CALIDAD = 75         # puntaje minimo (0-100): si nada lo supera, no llega nada
 CAPITAL = 100.0          # tu capital en USDT (solo para calcular el tamano de la posicion)
 RIESGO_PCT = 1.0         # % del capital que arriesgas por operacion
@@ -598,7 +600,35 @@ def fear_greed():
 
 
 # --------------------------------- ALERTAS -----------------------------------
-def evaluar(simbolo, tf, velas, cal, ses_ult, eventos, noticias):
+HORIZ_BARS = {"15m": 12, "30m": 24, "1h": 24, "4h": 18}
+BTC_ESTADO = [0]
+
+
+def objetivo_realista(velas, d, dist, horizonte, hist=300):
+    """Mira las ultimas velas: que parte de las veces el precio se movio al menos `dist` en la direccion d
+    dentro del horizonte tipico de la operacion. Si casi nunca, el objetivo es poco realista para esta moneda."""
+    n = len(velas)
+    tot = hits = 0
+    for j in range(max(0, n - 1 - hist), n - 1 - horizonte):
+        c = velas[j]["c"]
+        seg = velas[j + 1:j + 1 + horizonte]
+        mov = (max(x["h"] for x in seg) - c) if d == 1 else (c - min(x["l"] for x in seg))
+        tot += 1
+        hits += mov >= dist
+    return tot == 0 or hits / tot >= OBJ_MIN_PROB
+
+
+def tendencia_btc():
+    """Tendencia de Bitcoin en 1h: +1 alcista, -1 bajista, 0 mixta. Las demas monedas lo siguen mucho."""
+    v = bajar_velas("BTCUSDT", "1h", 120)
+    if len(v) < 60:
+        return 0
+    c = [x["c"] for x in v]
+    e20, e50 = ema(c, 20), ema(c, 50)
+    return 1 if (c[-1] > e50[-1] and e20[-1] > e50[-1]) else -1 if (c[-1] < e50[-1] and e20[-1] < e50[-1]) else 0
+
+
+def evaluar(simbolo, tf, velas, cal, ses_ult, eventos, noticias, btc=0):
     """Devuelve lista de (direccion, motivo_bloqueo_o_None) para la ultima vela cerrada."""
     i = len(velas) - 1
     res = []
@@ -618,6 +648,13 @@ def evaluar(simbolo, tf, velas, cal, ses_ult, eventos, noticias):
             p, _ = puntaje_noticias(noticias, simbolo)
             if (d == 1 and p <= -VETO_NOTICIAS) or (d == -1 and p >= VETO_NOTICIAS):
                 res.append((d, f"noticias en contra (puntaje {p:+.1f})"))
+                continue
+            if simbolo != "BTCUSDT" and btc == -d:
+                res.append((d, "Bitcoin va en contra (1h)"))
+                continue
+            dist = RR * ATR_STOP * cal["atr"][i]
+            if not objetivo_realista(velas, d, dist, HORIZ_BARS.get(tf, 12)):
+                res.append((d, "objetivo poco realista para esta moneda"))
                 continue
             res.append((d, None))
     return res
@@ -691,11 +728,13 @@ def procesar_candidatos(cands, est, ahora=None):
     libres = MAX_POR_HORA - len(est["enviadas"])
     elegidas = []
     hora = datetime.now().strftime("%H:%M:%S")
+    finde = datetime.fromtimestamp(ahora, timezone.utc).weekday() >= 5
+    umbral = MIN_CALIDAD_FINDE if finde else MIN_CALIDAD
     for c in sorted(cands, key=lambda c: -c["score"]):
         clave = f"{c['sym']}|{c['d']}"
         etiqueta = f"{hora} {c['sym']} {c['tf']} {'LONG' if c['d'] == 1 else 'SHORT'} calidad {c['score']}"
-        if c["score"] < MIN_CALIDAD:
-            print(f"{etiqueta}: descartada (menos de {MIN_CALIDAD})")
+        if c["score"] < umbral:
+            print(f"{etiqueta}: descartada (menos de {umbral}{' por ser fin de semana' if finde else ''})")
         elif clave in est["cooldown"]:
             print(f"{etiqueta}: descartada (ya avise de esta moneda hace poco)")
         elif libres <= 0:
@@ -758,6 +797,8 @@ def armar(simbolo, tf, d, velas, cal, eventos, noticias, fng, score=None):
         L.append(f"   “{top[:90]}”")
     if fng:
         L.append(f"🌡️ Animo del mercado: {FNG_ES.get(fng[1], fng[1])} ({fng[0]}/100)")
+    if simbolo != "BTCUSDT":
+        L.append("₿ Bitcoin (1h): " + {1: "alcista, a favor 👍", -1: "bajista, a favor 👍", 0: "mixto"}.get(BTC_ESTADO[0] * d, "mixto"))
     _, ses_nombre, ap = sesion_mercado()
     L.append(f"🌍 Mercados: {ses_nombre}")
     if ap:
@@ -813,6 +854,8 @@ def escanear(vistos, detalle=False, max_edad_min=None, candidatos=None):
     eventos =cacheado("calendario", 1800, cargar_calendario)
     noticias = cacheado("noticias", 600, cargar_noticias)
     fng = cacheado("fng", 3600, fear_greed)
+    btc = cacheado("btc1h", 600, tendencia_btc) or 0
+    BTC_ESTADO[0] = btc
     if detalle:
         print(f"Fear & Greed: {fng[0]} ({fng[1]})" if fng else "Fear & Greed: n/d")
         ev = evento_cerca(eventos)
@@ -840,7 +883,7 @@ def escanear(vistos, detalle=False, max_edad_min=None, candidatos=None):
                     sx = {1: "alcista", -1: "bajista", 0: "mixta", None: "-"}[ses]
                     print(f"{s:8} {tf:4} L{cal['longv'][i]}/{N_IND} S{cal['shortv'][i]}/{N_IND} 4h:{sx:8} RSI {cal['rsi'][i]:4.0f} "
                           f"ADX {cal['adx'][i]:3.0f} noticias {pn:+.1f}")
-                for d, bloqueo in evaluar(s, tf, velas, cal, ses, eventos, noticias):
+                for d, bloqueo in evaluar(s, tf, velas, cal, ses, eventos, noticias, btc):
                     if max_edad_min and time.time() * 1000 - (velas[-1]["t"] + TF_MS[tf]) > max_edad_min * 60000:
                         continue     # senal vieja (el script no corrio a tiempo): no avisa
                     clave =(s, tf, d, velas[-1]["t"])
@@ -941,6 +984,8 @@ def selftest():
     sc_mejor = puntaje_calidad("SOLUSDT", "30m", 1, sube, cs, [], datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc))
     sc_finde = puntaje_calidad("SOLUSDT", "30m", 1, sube, cs, [], datetime(2026, 12, 5, 5, 0, tzinfo=timezone.utc))
     assert 0 <= sc_finde < sc_mejor <= 100, (sc_finde, sc_mejor)
+    assert objetivo_realista(sube, 1, 0.0001, 24) is True
+    assert objetivo_realista(sube, 1, 1e9, 24) is False
     # limite por hora y pausa por moneda
     est = {}
     cc = [{"score": x, "sym": n, "tf": "15m", "d": 1, "msg": f"m{n}"} for x, n in ((90, "A"), (85, "B"), (80, "C"), (50, "D"))]
