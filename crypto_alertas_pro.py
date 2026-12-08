@@ -59,11 +59,11 @@ USAR_SHORT = True
 FILTRO_4H = True         # exige tendencia mayor 4h a favor (para 15m y 30m)
 CADA_SEGUNDOS = 60
 MAX_POR_HORA = 4         # tope de seguridad (no es objetivo): salen solo las que superan MIN_CALIDAD
-MIN_CALIDAD_FINDE = 85   # los fines de semana (poca liquidez) se exige mas
+MIN_CALIDAD_FINDE = 75   # los fines de semana (poca liquidez) se exige mas
 BTC_IMPULSO_1H = 1.2      # si Bitcoin se mueve mas de este % en 1 hora, el bot se pausa
 BTC_IMPULSO_VELA = 0.7   # o mas de este % en una sola vela de 15m
 OBJ_MIN_PROB = 0.30      # el objetivo tiene que haberse alcanzado en al menos 30% de los casos recientes
-MIN_CALIDAD = 75         # puntaje minimo (0-100): si nada lo supera, no llega nada
+MIN_CALIDAD = 65         # puntaje minimo (0-100): si nada lo supera, no llega nada
 CAPITAL = 100.0          # tu capital en USDT (solo para calcular el tamano de la posicion)
 RIESGO_PCT = 0.5         # % del capital que arriesgas por operacion
 LEV_MAX = 3              # apalancamiento maximo sugerido
@@ -875,7 +875,7 @@ def telegram(texto):
 PROX = {}
 
 
-def resumen_escaneo(stats, cands, umbral):
+def resumen_escaneo(stats, cands, umbral, acc=None):
     """Texto corto para el celular: que reviso el bot y que tan cerca estuvo de avisar."""
     filas = stats["filas"]
     nom = {1: "alcista", -1: "bajista", 0: "mixta", None: "-"}
@@ -899,6 +899,13 @@ def resumen_escaneo(stats, cands, umbral):
         L.append("Senales nuevas detectadas: ninguna.")
     if stats["bloqueos"]:
         L.append("Bloqueadas por filtros: " + ", ".join(f"{k} ({v})" for k, v in stats["bloqueos"].items()))
+    if acc:
+        L.append("")
+        L.append(f"📈 Ultimas 24 h: {acc['det']} senales detectadas, {acc['env']} enviadas.")
+        if acc["bloq"]:
+            L.append("Frenadas por: " + ", ".join(f"{k} ({v})" for k, v in sorted(acc["bloq"].items(), key=lambda kv: -kv[1])))
+        if acc["baja"]:
+            L.append(f"Con calidad insuficiente: {acc['baja']} (mejor puntaje: {acc['mejor']}/100)")
     cerca = sorted(filas, key=lambda f: -max(f[2], f[3]))[:5]
     if cerca:
         L.append("")
@@ -1087,7 +1094,9 @@ def selftest():
     env2 = procesar_candidatos([dict(cc[0]), {"score": 88, "sym": "E", "tf": "30m", "d": -1, "msg": "mE"}], est, t0 + 3700)  # A en pausa, E sale
     assert [c["sym"] for c in env2] == ["E"], env2
     rs = resumen_escaneo({"filas": [("SOLUSDT", "30m", 6, 2, -1), ("ETHUSDT", "15m", 1, 7, 1)], "bloqueos": {"Bitcoin va en contra": 2},
-                          "errores": ["XRPUSDT: boom"]}, [{"score": 70, "sym": "SOLUSDT", "tf": "30m", "d": 1}], 75)
+                          "errores": ["XRPUSDT: boom"]}, [{"score": 60, "sym": "SOLUSDT", "tf": "30m", "d": 1}], 65,
+                         {"det": 9, "env": 0, "baja": 3, "mejor": 62, "bloq": {"tendencia 4h en contra": 4}})
+    assert "Ultimas 24 h" in rs and "mejor puntaje: 62" in rs
     assert "Resumen del bot" in rs and "SOL 30m" in rs and "Bitcoin va en contra" in rs and "XRPUSDT" in rs, rs
     assert puntaje_calidad("SOLUSDT", "30m", -1, baja, cb, [], datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc), (6, "Extreme Fear")) <= \
         puntaje_calidad("SOLUSDT", "30m", -1, baja, cb, [], datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc), (50, "Neutral"))
@@ -1164,13 +1173,28 @@ def ciclo():
     cands = []
     stats = {"filas": [], "bloqueos": {}, "errores": []}
     escanear(vistos, max_edad_min=VENTANA_MIN, candidatos=cands, stats=stats)
-    procesar_candidatos(cands, est)
     ahora = time.time()
+    finde = datetime.now(timezone.utc).weekday() >= 5
+    umbral = MIN_CALIDAD_FINDE if finde else MIN_CALIDAD
+    elegidas = procesar_candidatos(cands, est)
+    # acumulado de 24 horas para el resumen
+    acc = est.get("acc") or {}
+    if not acc or ahora - acc.get("desde", 0) > 86400:
+        acc = {"desde": ahora, "det": 0, "env": 0, "baja": 0, "mejor": 0, "bloq": {}}
+    acc["det"] += len(cands) + sum(stats["bloqueos"].values())
+    acc["env"] += len(elegidas)
+    acc["baja"] += sum(1 for c in cands if c["score"] < umbral)
+    acc["mejor"] = max([acc["mejor"]] + [c["score"] for c in cands if c["score"] < umbral])
+    for k, v in stats["bloqueos"].items():
+        acc["bloq"][k] = acc["bloq"].get(k, 0) + v
+    est["acc"] = acc
     manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-    diario = datetime.now(timezone.utc).hour == 2 and ahora - est.get("ult_resumen", 0) > 20 * 3600
+    hoy = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    diario = datetime.now(timezone.utc).hour >= 2 and est.get("dia_resumen") != hoy
     if manual or diario:
-        finde = datetime.now(timezone.utc).weekday() >= 5
-        telegram(resumen_escaneo(stats, cands, MIN_CALIDAD_FINDE if finde else MIN_CALIDAD))
+        telegram(resumen_escaneo(stats, cands, umbral, acc))
+        if diario:
+            est["dia_resumen"] = hoy
         est["ult_resumen"] = ahora
     guardar_estado(vistos, est)
 
