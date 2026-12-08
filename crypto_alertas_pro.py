@@ -295,14 +295,14 @@ N_IND = len(NOMBRES_IND)
 def sesgo_4h(v4):
     """Devuelve (tiempos_de_cierre, sesgo) de la tendencia mayor: +1 alcista, -1 bajista, 0 mixto."""
     c = [x["c"] for x in v4]
-    e50, e200 = ema(c, 50), ema(c, 200)
+    e20, e50 = ema(c, 20), ema(c, 50)      # tendencia de unos dias (mas rapida que EMA50/200, que mira semanas)
     ct, bs = [], []
     for i, x in enumerate(v4):
         ct.append(x["t"] + TF_MS["4h"])
-        if i < 200:
+        if i < 60:
             bs.append(0)
         else:
-            bs.append(1 if (c[i] > e200[i] and e50[i] > e200[i]) else -1 if (c[i] < e200[i] and e50[i] < e200[i]) else 0)
+            bs.append(1 if (c[i] > e50[i] and e20[i] > e50[i]) else -1 if (c[i] < e50[i] and e20[i] < e50[i]) else 0)
     return ct, bs
 
 
@@ -320,7 +320,7 @@ def alinear_sesgo(velas, htf, tf):
 
 
 def direccion_ok(sesgo, d):
-    return sesgo is None or sesgo == d
+    return sesgo is None or sesgo == 0 or sesgo == d      # solo se bloquea si la tendencia 4h es claramente contraria
 
 
 # --------------------------------- BACKTEST ----------------------------------
