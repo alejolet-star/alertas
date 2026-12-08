@@ -660,28 +660,27 @@ def evaluar(simbolo, tf, velas, cal, ses_ult, eventos, noticias, btc=0, imp=0):
         if d == -1 and not USAR_SHORT:
             continue
         if serie[i] >= VOTOS_MIN and serie[i - 1] < VOTOS_MIN:
+            pen = []             # contratendencias: restan puntos y avisan, no bloquean
             if not direccion_ok(ses_ult, d):
-                res.append((d, "tendencia 4h en contra"))
-                continue
+                pen.append("4h")
             ev = evento_cerca(eventos)
             if ev:
-                res.append((d, f"evento {ev['pais']} {ev['titulo']}"))
+                res.append((d, f"evento {ev['pais']} {ev['titulo']}", []))
                 continue
             p, _ = puntaje_noticias(noticias, simbolo)
             if (d == 1 and p <= -VETO_NOTICIAS) or (d == -1 and p >= VETO_NOTICIAS):
-                res.append((d, f"noticias en contra (puntaje {p:+.1f})"))
+                res.append((d, f"noticias en contra (puntaje {p:+.1f})", []))
                 continue
             if imp:
-                res.append((d, "Bitcoin en movimiento brusco (espero que se calme)"))
+                res.append((d, "Bitcoin en movimiento brusco (espero que se calme)", []))
                 continue
             if simbolo != "BTCUSDT" and btc == -d:
-                res.append((d, "Bitcoin va en contra (1h)"))
-                continue
+                pen.append("btc")
             dist = RR * ATR_STOP * cal["atr"][i]
             if not objetivo_realista(velas, d, dist, HORIZ_BARS.get(tf, 12)):
-                res.append((d, "objetivo poco realista para esta moneda"))
+                res.append((d, "objetivo poco realista para esta moneda", []))
                 continue
-            res.append((d, None))
+            res.append((d, None, pen))
     return res
 
 
@@ -725,7 +724,7 @@ TIPO_OP = {"15m": ("⚡ SCALPING", "minutos a 2-3 horas. Cerrala hoy mismo"),
 PESO_TF = {"15m": 3, "30m": 6, "1h": 8, "4h": 10}
 
 
-def puntaje_calidad(simbolo, tf, d, velas, cal, noticias, ahora=None, fng=None, diario=0):
+def puntaje_calidad(simbolo, tf, d, velas, cal, noticias, ahora=None, fng=None, diario=0, pen=()):
     """Calidad de la senal de 0 a 100: votos 35, fuerza ADX 15, temporalidad 10, noticias 10, stop razonable 10,
     volumen 10, horario de mercados 10 (menos 10 si es la apertura de Londres, Nueva York o Tokio)."""
     i = len(velas) - 1
@@ -742,6 +741,10 @@ def puntaje_calidad(simbolo, tf, d, velas, cal, noticias, ahora=None, fng=None, 
     pts += 10 * min(vr, 2) / 2
     ses, _, ap = sesion_mercado(ahora)
     pts += ses - (10 if ap else 0)
+    if "4h" in pen:
+        pts -= 12            # va contra la tendencia de 4h
+    if "btc" in pen:
+        pts -= 10            # va contra Bitcoin
     if diario == -d:
         pts -= 15            # va contra la tendencia del grafico diario
     if fng and ((d == -1 and fng[0] <= 15) or (d == 1 and fng[0] >= 85)):
@@ -783,9 +786,9 @@ FNG_ES = {"Extreme Fear": "miedo extremo", "Fear": "miedo", "Neutral": "neutral"
           "Extreme Greed": "codicia extrema"}
 
 
-def tamano_posicion(stop_frac):
+def tamano_posicion(stop_frac, factor=1.0):
     """Cuanto abrir para perder solo RIESGO_PCT del capital si toca el stop, sin pasar el margen maximo."""
-    riesgo = CAPITAL * RIESGO_PCT / 100
+    riesgo = CAPITAL * RIESGO_PCT / 100 * factor
     margen_max = CAPITAL * MARGEN_MAX_PCT / 100
     nocional = min(riesgo / max(stop_frac, 1e-9), margen_max * LEV_MAX)
     lev = max(1, min(LEV_MAX, int(nocional / margen_max + 0.999)))
@@ -807,7 +810,7 @@ def frescura(velas, tf, p, riesgo):
             "👉 Poné el stop apenas entres.", ""]
 
 
-def armar(simbolo, tf, d, velas, cal, eventos, noticias, fng, score=None, diario=0):
+def armar(simbolo, tf, d, velas, cal, eventos, noticias, fng, score=None, diario=0, pen=()):
     """Mensaje facil de leer: que, cuanto arriesgas, cuanto podes ganar y que tan fuerte es la senal."""
     i = len(velas) - 1
     p, a = velas[i]["c"], cal["atr"][i]
@@ -828,7 +831,8 @@ def armar(simbolo, tf, d, velas, cal, eventos, noticias, fng, score=None, diario
          f"🛑 Stop: {fmt(stop)} ({(stop / p - 1) * 100:+.1f}%). Si llega ahi, la idea fallo.",
          f"🎯 Objetivo: {fmt(obj)} ({(obj / p - 1) * 100:+.1f}%)",
          f"⚖️ Arriesgas {abs(stop / p - 1) * 100:.1f}% para ganar {abs(obj / p - 1) * 100:.1f}%", "",
-         tamano_posicion(abs(stop / p - 1)), "",
+         tamano_posicion(abs(stop / p - 1), 0.5 if pen else 1.0), "",
+         *(["⚠️ OJO, es a contratendencia: " + " y ".join({"4h": "va contra la tendencia de 4h", "btc": "va contra Bitcoin"}[x] for x in pen) + ". Por eso la posicion sugerida es la mitad.", ""] if pen else []),
          *frescura(velas, tf, p, riesgo),
          f"📊 Fuerza de la senal: {fuerza} ({n_ok}/{N_IND})", barra]
     if score is not None:
@@ -842,7 +846,8 @@ def armar(simbolo, tf, d, velas, cal, eventos, noticias, fng, score=None, diario
         L.append(f"🌡️ Animo del mercado: {FNG_ES.get(fng[1], fng[1])} ({fng[0]}/100)")
     L.append("📆 Tendencia diaria: " + {1: "alcista", -1: "bajista", 0: "mixta"}[diario] + (" ⚠️ va en contra" if diario == -d else " 👍 a favor" if diario == d else ""))
     if simbolo != "BTCUSDT":
-        L.append("₿ Bitcoin (1h): " + {1: "alcista, a favor 👍", -1: "bajista, a favor 👍", 0: "mixto"}.get(BTC_ESTADO[0] * d, "mixto"))
+        L.append("₿ Bitcoin (1h): " + {1: "alcista", -1: "bajista", 0: "mixto"}[BTC_ESTADO[0]]
+                 + (" 👍 a favor" if BTC_ESTADO[0] == d else " ⚠️ en contra" if BTC_ESTADO[0] == -d else ""))
     _, ses_nombre, ap = sesion_mercado()
     L.append(f"🌍 Mercados: {ses_nombre}")
     if ap:
@@ -976,7 +981,7 @@ def escanear(vistos, detalle=False, max_edad_min=None, candidatos=None, stats=No
                     sx = {1: "alcista", -1: "bajista", 0: "mixta", None: "-"}[ses]
                     print(f"{s:8} {tf:4} L{cal['longv'][i]}/{N_IND} S{cal['shortv'][i]}/{N_IND} 4h:{sx:8} RSI {cal['rsi'][i]:4.0f} "
                           f"ADX {cal['adx'][i]:3.0f} noticias {pn:+.1f}")
-                for d, bloqueo in evaluar(s, tf, velas, cal, ses, eventos, noticias, btc, imp):
+                for d, bloqueo, pen in evaluar(s, tf, velas, cal, ses, eventos, noticias, btc, imp):
                     if max_edad_min and time.time() * 1000 - (velas[-1]["t"] + TF_MS[tf]) > max_edad_min * 60000:
                         continue     # senal vieja (el script no corrio a tiempo): no avisa
                     clave =(s, tf, d, velas[-1]["t"])
@@ -990,8 +995,8 @@ def escanear(vistos, detalle=False, max_edad_min=None, candidatos=None, stats=No
                             m = bloqueo.split(" (")[0] if not bloqueo.startswith("evento") else "evento economico cerca"
                             stats["bloqueos"][m] = stats["bloqueos"].get(m, 0) + 1
                         continue
-                    sc = puntaje_calidad(s, tf, d, velas, cal, noticias, fng=fng, diario=diario)
-                    msg = armar(s, tf, d, velas, cal, eventos, noticias, fng, sc, diario)
+                    sc = puntaje_calidad(s, tf, d, velas, cal, noticias, fng=fng, diario=diario, pen=pen)
+                    msg = armar(s, tf, d, velas, cal, eventos, noticias, fng, sc, diario, pen)
                     if candidatos is not None:
                         candidatos.append({"score": sc, "sym": s, "tf": tf, "d": d, "msg": msg})
                         continue
@@ -1102,6 +1107,12 @@ def selftest():
         puntaje_calidad("SOLUSDT", "30m", -1, baja, cb, [], datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc), (50, "Neutral"))
     vf = [dict(x, t=int(time.time() * 1000) // 900000 * 900000 - 900000 * (len(sube) - k)) for k, x in enumerate(sube)]
     assert "Senal de hace" in "\n".join(frescura(vf, "15m", 100.0, 1.0))
+    assert puntaje_calidad("SOLUSDT", "30m", 1, sube, cs, [], datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc), pen=("4h", "btc")) < sc_mejor
+    mp = armar("SOLUSDT", "30m", 1, sube, cs, [], [], None, 70, 0, ("4h",))
+    assert "contratendencia" in mp and "tendencia de 4h" in mp
+    BTC_ESTADO[0] = -1
+    assert "bajista ⚠️ en contra" in armar("SOLUSDT", "30m", 1, sube, cs, [], [], None, 70) and "bajista 👍 a favor" in armar("SOLUSDT", "30m", -1, baja, cb, [], [], None, 70)
+    BTC_ESTADO[0] = 0
     msg = armar("SOLUSDT", "15m", 1, sube, cs, [], [], (9, "Extreme Fear"), 82)
     assert "POSIBLE COMPRA" in msg and "SOL" in msg and "Stop" in msg and "Objetivo" in msg and "miedo extremo" in msg
     msg2 = armar("ADAUSDT", "30m", -1, baja, cb, [], [], None)
