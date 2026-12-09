@@ -68,6 +68,8 @@ CAPITAL = 100.0          # tu capital en USDT (solo para calcular el tamano de l
 RIESGO_PCT = 0.5         # % del capital que arriesgas por operacion
 LEV_MAX = 3              # apalancamiento maximo sugerido
 MARGEN_MAX_PCT = 25      # % maximo del capital como margen en una sola operacion
+PRUEBA_RESTA = 15        # senales de prueba: hasta 15 puntos por debajo del minimo (marcadas, para medir, NO operar)
+MAX_PRUEBA_DIA = 6       # maximo de senales de prueba por dia
 COOLDOWN_H = 4           # no repite la misma moneda y direccion durante estas horas
 
 ADX_MIN = 20
@@ -766,7 +768,16 @@ def procesar_candidatos(cands, est, ahora=None):
         clave = f"{c['sym']}|{c['d']}"
         etiqueta = f"{hora} {c['sym']} {c['tf']} {'LONG' if c['d'] == 1 else 'SHORT'} calidad {c['score']}"
         if c["score"] < umbral:
-            print(f"{etiqueta}: descartada (menos de {umbral}{' por ser fin de semana' if finde else ''})")
+            n_pruebas = len([t for t in est.get("pruebas", []) if ahora - t < 86400])
+            if c["score"] >= umbral - PRUEBA_RESTA and clave not in est["cooldown"] and n_pruebas < MAX_PRUEBA_DIA:
+                texto = ("🧪 SEÑAL DE PRUEBA · NO OPERAR\nCalidad media: la mando solo para medir si el bot acierta. "
+                         "Si llega una de ALTA calidad, esa si es para operar.\n\n" + c["msg"])
+                print("\a" + hora + "\n" + texto + "\n")
+                telegram(texto)
+                est["pruebas"] = [t for t in est.get("pruebas", []) if ahora - t < 86400] + [ahora]
+                est["cooldown"][clave] = ahora
+            else:
+                print(f"{etiqueta}: descartada (menos de {umbral}{' por ser fin de semana' if finde else ''})")
         elif clave in est["cooldown"]:
             print(f"{etiqueta}: descartada (ya avise de esta moneda hace poco)")
         elif libres <= 0:
@@ -1096,6 +1107,7 @@ def selftest():
     env = procesar_candidatos(cc, est, t0)
     assert [c["sym"] for c in env] == ["A", "B", "C"], env
     assert procesar_candidatos([cc[2]], est, t0 + 600) == []                       # presupuesto de la hora agotado
+    assert len(est.get("pruebas", [])) == 1, est      # D (calidad 50) salio como senal de prueba, no como alerta
     env2 = procesar_candidatos([dict(cc[0]), {"score": 88, "sym": "E", "tf": "30m", "d": -1, "msg": "mE"}], est, t0 + 3700)  # A en pausa, E sale
     assert [c["sym"] for c in env2] == ["E"], env2
     rs = resumen_escaneo({"filas": [("SOLUSDT", "30m", 6, 2, -1), ("ETHUSDT", "15m", 1, 7, 1)], "bloqueos": {"Bitcoin va en contra": 2},
