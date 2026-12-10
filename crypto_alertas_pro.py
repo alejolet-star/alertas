@@ -680,8 +680,7 @@ def evaluar(simbolo, tf, velas, cal, ses_ult, eventos, noticias, btc=0, imp=0):
                 pen.append("btc")
             dist = RR * ATR_STOP * cal["atr"][i]
             if not objetivo_realista(velas, d, dist, HORIZ_BARS.get(tf, 12)):
-                res.append((d, "objetivo poco realista para esta moneda", []))
-                continue
+                pen.append("obj")    # objetivo dificil: resta puntos y avisa, no bloquea
             res.append((d, None, pen))
     return res
 
@@ -747,6 +746,8 @@ def puntaje_calidad(simbolo, tf, d, velas, cal, noticias, ahora=None, fng=None, 
         pts -= 12            # va contra la tendencia de 4h
     if "btc" in pen:
         pts -= 10            # va contra Bitcoin
+    if "obj" in pen:
+        pts -= 10            # el objetivo rara vez se alcanzo en el historial reciente
     if diario == -d:
         pts -= 15            # va contra la tendencia del grafico diario
     if fng and ((d == -1 and fng[0] <= 15) or (d == 1 and fng[0] >= 85)):
@@ -843,7 +844,7 @@ def armar(simbolo, tf, d, velas, cal, eventos, noticias, fng, score=None, diario
          f"🎯 Objetivo: {fmt(obj)} ({(obj / p - 1) * 100:+.1f}%)",
          f"⚖️ Arriesgas {abs(stop / p - 1) * 100:.1f}% para ganar {abs(obj / p - 1) * 100:.1f}%", "",
          tamano_posicion(abs(stop / p - 1), 0.5 if pen else 1.0), "",
-         *(["⚠️ OJO, es a contratendencia: " + " y ".join({"4h": "va contra la tendencia de 4h", "btc": "va contra Bitcoin"}[x] for x in pen) + ". Por eso la posicion sugerida es la mitad.", ""] if pen else []),
+         *(["⚠️ OJO, mas riesgo: " + " y ".join({"4h": "va contra la tendencia de 4h", "btc": "va contra Bitcoin", "obj": "el objetivo rara vez se alcanzo en el historial reciente de esta moneda"}[x] for x in pen) + ". Por eso la posicion sugerida es la mitad.", ""] if pen else []),
          *frescura(velas, tf, p, riesgo),
          f"📊 Fuerza de la senal: {fuerza} ({n_ok}/{N_IND})", barra]
     if score is not None:
@@ -1121,7 +1122,7 @@ def selftest():
     assert "Senal de hace" in "\n".join(frescura(vf, "15m", 100.0, 1.0))
     assert puntaje_calidad("SOLUSDT", "30m", 1, sube, cs, [], datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc), pen=("4h", "btc")) < sc_mejor
     mp = armar("SOLUSDT", "30m", 1, sube, cs, [], [], None, 70, 0, ("4h",))
-    assert "contratendencia" in mp and "tendencia de 4h" in mp
+    assert "mas riesgo" in mp and "tendencia de 4h" in mp
     BTC_ESTADO[0] = -1
     assert "bajista ⚠️ en contra" in armar("SOLUSDT", "30m", 1, sube, cs, [], [], None, 70) and "bajista 👍 a favor" in armar("SOLUSDT", "30m", -1, baja, cb, [], [], None, 70)
     BTC_ESTADO[0] = 0
