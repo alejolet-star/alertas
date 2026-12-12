@@ -71,6 +71,11 @@ MARGEN_MAX_PCT = 25      # % maximo del capital como margen en una sola operacio
 PRUEBA_RESTA = 15        # senales de prueba: hasta 15 puntos por debajo del minimo (marcadas, para medir, NO operar)
 MAX_PRUEBA_DIA = 6       # maximo de senales de prueba por dia
 COOLDOWN_H = 4           # no repite la misma moneda y direccion durante estas horas
+SILENCIO_DESDE, SILENCIO_HASTA = 23, 8   # hora Argentina: de 23:00 a 08:00 no manda nada (dormis)
+VOLATIL_DESDE, VOLATIL_HASTA = 10.5, 13.0  # hora Argentina: apertura de EE.UU. y datos de las 10:30, el tramo mas movido
+VOLATIL_RESTA = 10       # puntos que resta en ese tramo (15m resta otro tanto)
+EXT_VELAS, EXT_ATR = 8, 4.5   # "entrada tardia": si en las ultimas 8 velas ya se movio mas de 4.5 ATR en esa direccion
+EXT_RESTA = 12           # puntos que resta una entrada tardia (otros 8 si es SHORT de 15:00 a 22:00 Argentina)
 
 ADX_MIN = 20
 RSI_MAX_LONG = 75        # no comprar si ya esta muy sobrecomprado
@@ -678,6 +683,8 @@ def evaluar(simbolo, tf, velas, cal, ses_ult, eventos, noticias, btc=0, imp=0):
                 continue
             if simbolo != "BTCUSDT" and btc == -d:
                 pen.append("btc")
+            if exceso_movimiento(velas, cal["atr"], d) > EXT_ATR:
+                pen.append("ext")    # entrada tardia: el movimiento ya ocurrio
             dist = RR * ATR_STOP * cal["atr"][i]
             if not objetivo_realista(velas, d, dist, HORIZ_BARS.get(tf, 12)):
                 pen.append("obj")    # objetivo dificil: resta puntos y avisa, no bloquea
@@ -718,6 +725,30 @@ def sesion_mercado(ahora=None):
     return 0, "Fuera del horario de los grandes mercados", ap
 
 
+def hora_ar(ahora=None):
+    """Hora Argentina como numero (10.5 = 10:30)."""
+    t = (ahora or datetime.now(timezone.utc)).astimezone(AR)
+    return t.hour + t.minute / 60
+
+
+def en_silencio(ahora=None):
+    h = hora_ar(ahora)
+    return h >= SILENCIO_DESDE or h < SILENCIO_HASTA
+
+
+def tramo_volatil(ahora=None):
+    ahora = ahora or datetime.now(timezone.utc)
+    return ahora.astimezone(AR).weekday() < 5 and VOLATIL_DESDE <= hora_ar(ahora) < VOLATIL_HASTA
+
+
+def exceso_movimiento(velas, atr, d):
+    """Cuantos ATR se movio el precio en la direccion d en las ultimas EXT_VELAS velas (entrada tardia si es mucho)."""
+    i = len(velas) - 1
+    if i < EXT_VELAS or not atr[i]:
+        return 0.0
+    return (velas[i]["c"] - velas[i - EXT_VELAS]["c"]) * d / atr[i]
+
+
 TIPO_OP = {"15m": ("⚡ SCALPING", "minutos a 2-3 horas. Cerrala hoy mismo"),
            "30m": ("📅 INTRADIA", "de 2 a 12 horas. Cerrala en el dia"),
            "1h": ("📅 INTRADIA", "de 4 a 24 horas"),
@@ -748,6 +779,12 @@ def puntaje_calidad(simbolo, tf, d, velas, cal, noticias, ahora=None, fng=None, 
         pts -= 10            # va contra Bitcoin
     if "obj" in pen:
         pts -= 10            # el objetivo rara vez se alcanzo en el historial reciente
+    if "ext" in pen:
+        pts -= EXT_RESTA     # entrada tardia
+        if d == -1 and 15 <= hora_ar(ahora) < 22:
+            pts -= 8         # SHORT por la tarde/noche tras una caida fuerte: suele frenar y rebotar
+    if tramo_volatil(ahora):
+        pts -= VOLATIL_RESTA + (VOLATIL_RESTA if tf == "15m" else 0)   # tramo mas movido del dia
     if diario == -d:
         pts -= 15            # va contra la tendencia del grafico diario
     if fng and ((d == -1 and fng[0] <= 15) or (d == 1 and fng[0] >= 85)):
@@ -844,7 +881,7 @@ def armar(simbolo, tf, d, velas, cal, eventos, noticias, fng, score=None, diario
          f"🎯 Objetivo: {fmt(obj)} ({(obj / p - 1) * 100:+.1f}%)",
          f"⚖️ Arriesgas {abs(stop / p - 1) * 100:.1f}% para ganar {abs(obj / p - 1) * 100:.1f}%", "",
          tamano_posicion(abs(stop / p - 1), 0.5 if pen else 1.0), "",
-         *(["⚠️ OJO, mas riesgo: " + " y ".join({"4h": "va contra la tendencia de 4h", "btc": "va contra Bitcoin", "obj": "el objetivo rara vez se alcanzo en el historial reciente de esta moneda"}[x] for x in pen) + ". Por eso la posicion sugerida es la mitad.", ""] if pen else []),
+         *(["⚠️ OJO, mas riesgo: " + " y ".join({"4h": "va contra la tendencia de 4h", "btc": "va contra Bitcoin", "obj": "el objetivo rara vez se alcanzo en el historial reciente de esta moneda", "ext": "el precio ya se movio mucho en esta direccion (entrada tardia)"}[x] for x in pen) + ". Por eso la posicion sugerida es la mitad.", ""] if pen else []),
          *frescura(velas, tf, p, riesgo),
          f"📊 Fuerza de la senal: {fuerza} ({n_ok}/{N_IND})", barra]
     if score is not None:
@@ -1091,12 +1128,12 @@ def selftest():
     assert "RESUMEN SIMPLE" in t and "VEREDICTO" in t and "ADA 30m" in t
     assert semaforo({"n": 40, "exp": 0.2, "pf": 1.5}) == "🟢" and semaforo({"n": 5, "exp": 0.3, "pf": 3}) == "⚪"
     # horarios de mercado (diciembre: Londres = UTC, Nueva York = UTC-5)
-    assert sesion_mercado(datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc))[0] == 10     # miercoles, Londres+NY
+    assert sesion_mercado(datetime(2026, 12, 2, 16, 0, tzinfo=timezone.utc))[0] == 10     # miercoles, Londres+NY
     assert sesion_mercado(datetime(2026, 12, 5, 5, 0, tzinfo=timezone.utc))[0] == 0       # sabado
     assert sesion_mercado(datetime(2026, 12, 7, 14, 35, tzinfo=timezone.utc))[2] is True  # 5 min tras apertura NY
     assert sesion_mercado(datetime(2026, 12, 7, 8, 5, tzinfo=timezone.utc))[2] is True    # 5 min tras apertura Londres
-    assert sesion_mercado(datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc))[2] is False
-    sc_mejor = puntaje_calidad("SOLUSDT", "30m", 1, sube, cs, [], datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc))
+    assert sesion_mercado(datetime(2026, 12, 2, 16, 0, tzinfo=timezone.utc))[2] is False
+    sc_mejor = puntaje_calidad("SOLUSDT", "30m", 1, sube, cs, [], datetime(2026, 12, 2, 16, 0, tzinfo=timezone.utc))
     sc_finde = puntaje_calidad("SOLUSDT", "30m", 1, sube, cs, [], datetime(2026, 12, 5, 5, 0, tzinfo=timezone.utc))
     assert 0 <= sc_finde < sc_mejor <= 100, (sc_finde, sc_mejor)
     assert objetivo_realista(sube, 1, 0.0001, 24) is True
@@ -1116,13 +1153,26 @@ def selftest():
                          {"det": 9, "env": 0, "baja": 3, "mejor": 62, "bloq": {"tendencia 4h en contra": 4}})
     assert "Ultimas 24 h" in rs and "mejor puntaje: 62" in rs
     assert "Resumen del bot" in rs and "SOL 30m" in rs and "Bitcoin va en contra" in rs and "XRPUSDT" in rs, rs
-    assert puntaje_calidad("SOLUSDT", "30m", -1, baja, cb, [], datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc), (6, "Extreme Fear")) <= \
-        puntaje_calidad("SOLUSDT", "30m", -1, baja, cb, [], datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc), (50, "Neutral"))
+    assert puntaje_calidad("SOLUSDT", "30m", -1, baja, cb, [], datetime(2026, 12, 2, 16, 0, tzinfo=timezone.utc), (6, "Extreme Fear")) <= \
+        puntaje_calidad("SOLUSDT", "30m", -1, baja, cb, [], datetime(2026, 12, 2, 16, 0, tzinfo=timezone.utc), (50, "Neutral"))
     vf = [dict(x, t=int(time.time() * 1000) // 900000 * 900000 - 900000 * (len(sube) - k)) for k, x in enumerate(sube)]
     assert "Senal de hace" in "\n".join(frescura(vf, "15m", 100.0, 1.0))
-    assert puntaje_calidad("SOLUSDT", "30m", 1, sube, cs, [], datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc), pen=("4h", "btc")) < sc_mejor
+    assert puntaje_calidad("SOLUSDT", "30m", 1, sube, cs, [], datetime(2026, 12, 2, 16, 0, tzinfo=timezone.utc), pen=("4h", "btc")) < sc_mejor
     mp = armar("SOLUSDT", "30m", 1, sube, cs, [], [], None, 70, 0, ("4h",))
     assert "mas riesgo" in mp and "tendencia de 4h" in mp
+    # horario silencioso (23-08 Argentina), tramo volatil (10:30-13:00) y entrada tardia
+    assert en_silencio(datetime(2026, 12, 8, 2, 0, tzinfo=timezone.utc)) and en_silencio(datetime(2026, 12, 8, 10, 59, tzinfo=timezone.utc))
+    assert not en_silencio(datetime(2026, 12, 8, 11, 0, tzinfo=timezone.utc)) and not en_silencio(datetime(2026, 12, 8, 1, 59, tzinfo=timezone.utc))
+    assert tramo_volatil(datetime(2026, 12, 8, 14, 0, tzinfo=timezone.utc)) and not tramo_volatil(datetime(2026, 12, 8, 16, 30, tzinfo=timezone.utc))
+    assert not tramo_volatil(datetime(2026, 12, 12, 14, 0, tzinfo=timezone.utc))     # sabado
+    fuera = datetime(2026, 12, 8, 19, 0, tzinfo=timezone.utc)      # 16:00 Argentina
+    dentro = datetime(2026, 12, 8, 14, 0, tzinfo=timezone.utc)     # 11:00 Argentina
+    assert puntaje_calidad("SOLUSDT", "30m", 1, sube, cs, [], dentro) < puntaje_calidad("SOLUSDT", "30m", 1, sube, cs, [], fuera)
+    assert puntaje_calidad("SOLUSDT", "15m", 1, sube, cs, [], dentro) < puntaje_calidad("SOLUSDT", "30m", 1, sube, cs, [], dentro)
+    assert puntaje_calidad("SOLUSDT", "30m", -1, baja, cb, [], fuera, pen=("ext",)) < puntaje_calidad("SOLUSDT", "30m", -1, baja, cb, [], fuera) - EXT_RESTA + 1
+    caida = [{"t": i * 900000, "o": 100.0 - i, "h": 100.5 - i, "l": 99.5 - i, "c": 100.0 - i, "v": 1.0} for i in range(30)]
+    assert exceso_movimiento(caida, [1.0] * 30, -1) > EXT_ATR and exceso_movimiento(caida, [1.0] * 30, 1) < 0
+    assert "entrada tardia" in armar("SOLUSDT", "30m", -1, baja, cb, [], [], None, 70, 0, ("ext",))
     BTC_ESTADO[0] = -1
     assert "bajista ⚠️ en contra" in armar("SOLUSDT", "30m", 1, sube, cs, [], [], None, 70) and "bajista 👍 a favor" in armar("SOLUSDT", "30m", -1, baja, cb, [], [], None, 70)
     BTC_ESTADO[0] = 0
@@ -1200,7 +1250,9 @@ def ciclo():
     ahora = time.time()
     finde = datetime.now(timezone.utc).weekday() >= 5
     umbral = MIN_CALIDAD_FINDE if finde else MIN_CALIDAD
-    elegidas = procesar_candidatos(cands, est)
+    manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+    silencio = en_silencio() and not manual
+    elegidas = [] if silencio else procesar_candidatos(cands, est)   # de noche mira y anota, pero no avisa
     # acumulado de 24 horas para el resumen
     acc = est.get("acc") or {}
     if not acc or ahora - acc.get("desde", 0) > 86400:
@@ -1212,9 +1264,8 @@ def ciclo():
     for k, v in stats["bloqueos"].items():
         acc["bloq"][k] = acc["bloq"].get(k, 0) + v
     est["acc"] = acc
-    manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-    hoy = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    diario = datetime.now(timezone.utc).hour >= 2 and est.get("dia_resumen") != hoy
+    hoy = datetime.now(AR).strftime("%Y-%m-%d")
+    diario = hora_ar() >= SILENCIO_HASTA and est.get("dia_resumen") != hoy   # primer resumen del dia, ya despierto
     if manual or diario:
         telegram(resumen_escaneo(stats, cands, umbral, acc))
         if diario:
