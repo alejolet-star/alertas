@@ -27,4 +27,5 @@ jobs:
           git config user.name "alertas-bot"
           git config user.email "alertas-bot@users.noreply.github.com"
           git add estado.json
+          [ -f historial.json ] && git add historial.json || true
           git diff --cached --quiet || (git commit -m "estado" && git push)
