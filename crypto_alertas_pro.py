@@ -792,6 +792,108 @@ def puntaje_calidad(simbolo, tf, d, velas, cal, noticias, ahora=None, fng=None, 
     return int(round(max(0, min(100, pts))))
 
 
+HIST_ARCHIVO = "historial.json"
+HIST_VENCE_DIAS = 3      # una senal que no toca ni stop ni objetivo en 3 dias se da por vencida
+HIST_GUARDA_DIAS = 60
+
+
+def registrar(est, c, tipo, ahora):
+    """Anota una senal enviada (real o de prueba) con entrada, stop y objetivo, para revisar despues si se cumplio."""
+    if "p" not in c or "riesgo" not in c:
+        return
+    est.setdefault("hist_nuevas", []).append({
+        "id": f"{c['sym']}|{c['tf']}|{c['d']}|{c['t']}", "sym": c["sym"], "tf": c["tf"], "d": c["d"], "tipo": tipo,
+        "score": c["score"], "ts": int(ahora), "t": c["t"], "pen": c.get("pen", []),
+        "entrada": c["p"], "stop": c["p"] - c["d"] * c["riesgo"], "obj": c["p"] + c["d"] * RR * c["riesgo"],
+        "res": None, "mfe": 0.0, "mae": 0.0, "ult": c["p"], "fin": None})
+
+
+def velas_desde(simbolo, tf, t0):
+    """Velas cerradas que empiezan en t0 (ms) o despues."""
+    d = pedir("/api/v3/klines", {"symbol": simbolo, "interval": tf, "startTime": int(t0), "limit": 1000})
+    ahora = int(time.time() * 1000)
+    return [{"t": k[0], "h": float(k[2]), "l": float(k[3]), "c": float(k[4])} for k in d if k[6] < ahora]
+
+
+def seguir(h, velas, ahora):
+    """Recorre las velas posteriores a la senal. Si en una misma vela toca stop y objetivo, cuenta el stop (lo prudente)."""
+    e, d = h["entrada"], h["d"]
+    for v in velas:
+        if h["res"] or v["t"] <= h["t"]:
+            continue
+        fav = ((v["h"] if d == 1 else v["l"]) - e) * d / e * 100
+        adv = (e - (v["l"] if d == 1 else v["h"])) * d / e * 100
+        h["mfe"], h["mae"] = max(h["mfe"], fav), max(h["mae"], adv)
+        h["ult"] = v["c"]
+        if (d == 1 and v["l"] <= h["stop"]) or (d == -1 and v["h"] >= h["stop"]):
+            h["res"], h["fin"] = "stop", v["t"]
+        elif (d == 1 and v["h"] >= h["obj"]) or (d == -1 and v["l"] <= h["obj"]):
+            h["res"], h["fin"] = "obj", v["t"]
+    if not h["res"] and ahora - h["ts"] > HIST_VENCE_DIAS * 86400:
+        h["res"], h["fin"] = "vencida", int(ahora * 1000)
+    return h
+
+
+def actualizar_historial(hist, ahora=None, traer=None):
+    ahora = ahora or time.time()
+    traer = traer or velas_desde
+    for h in [h for h in hist if not h["res"]][:40]:
+        try:
+            seguir(h, traer(h["sym"], h["tf"], h["t"] + TF_MS[h["tf"]]), ahora)
+        except Exception as ex:
+            print(f"historial {h['id']}: {ex}")
+    return hist
+
+
+def r_de(h):
+    """Resultado en R: objetivo = +RR, stop = -1, abierta = ganancia o perdida de hoy medida en riesgos."""
+    if h["res"] == "obj":
+        return float(RR)
+    if h["res"] == "stop":
+        return -1.0
+    riesgo = abs(h["stop"] - h["entrada"]) / h["entrada"] * 100
+    return (h["ult"] - h["entrada"]) * h["d"] / h["entrada"] * 100 / riesgo
+
+
+def texto_registro(hist, ahora=None, dias=7):
+    ahora = ahora or time.time()
+    L = [f"📒 Registro de senales (ultimos {dias} dias)"]
+    hay = False
+    for tipo, nombre in (("real", "Reales"), ("prueba", "De prueba")):
+        hs = [h for h in hist if h["tipo"] == tipo and ahora - h["ts"] < dias * 86400]
+        if not hs:
+            continue
+        hay = True
+        n = lambda r: sum(1 for h in hs if h["res"] == r)
+        ab = sum(1 for h in hs if not h["res"])
+        L.append(f"{nombre}: {len(hs)} | 🎯 {n('obj')} objetivo | 🛑 {n('stop')} stop | ⏳ {ab} abiertas"
+                 + (f" | {n('vencida')} vencidas" if n("vencida") else "") + f" | balance {sum(r_de(h) for h in hs):+.1f}R")
+    if not hay:
+        return L[0] + "\nTodavia no hay senales registradas."
+    L.append("(R = lo que arriesgabas: objetivo +2R, stop -1R)")
+    ult = sorted([h for h in hist if h["tipo"] == "real"], key=lambda h: -h["ts"])[:5]
+    for h in ult:
+        est = {"obj": "🎯 objetivo", "stop": "🛑 stop", "vencida": "⌛ vencida", None: "⏳ abierta"}[h["res"]]
+        L.append(f"• {h['sym'].replace('USDT', '')} {h['tf']} {'COMPRA' if h['d'] == 1 else 'VENTA'} "
+                 f"{datetime.fromtimestamp(h['ts'], AR).strftime('%d/%m %H:%M')}: {est} ({r_de(h):+.1f}R)")
+    return "\n".join(L)
+
+
+def cargar_historial():
+    try:
+        with open(HIST_ARCHIVO) as fh:
+            return json.load(fh)
+    except Exception:
+        return []
+
+
+def guardar_historial(hist, ahora=None):
+    ahora = ahora or time.time()
+    hist = [h for h in hist if ahora - h["ts"] < HIST_GUARDA_DIAS * 86400]
+    with open(HIST_ARCHIVO, "w") as fh:
+        json.dump(hist, fh)
+
+
 def procesar_candidatos(cands, est, ahora=None):
     """Elige las mejores senales respetando el maximo por hora y la pausa por moneda. est se guarda entre corridas."""
     ahora = ahora or time.time()
@@ -814,6 +916,7 @@ def procesar_candidatos(cands, est, ahora=None):
                 telegram(texto)
                 est["pruebas"] = [t for t in est.get("pruebas", []) if ahora - t < 86400] + [ahora]
                 est["cooldown"][clave] = ahora
+                registrar(est, c, "prueba", ahora)
             else:
                 print(f"{etiqueta}: descartada (menos de {umbral}{' por ser fin de semana' if finde else ''})")
         elif clave in est["cooldown"]:
@@ -825,6 +928,7 @@ def procesar_candidatos(cands, est, ahora=None):
             telegram(c["msg"])
             est["enviadas"].append(ahora)
             est["cooldown"][clave] = ahora
+            registrar(est, c, "real", ahora)
             libres -= 1
             elegidas.append(c)
     return elegidas
@@ -1047,7 +1151,8 @@ def escanear(vistos, detalle=False, max_edad_min=None, candidatos=None, stats=No
                     sc = puntaje_calidad(s, tf, d, velas, cal, noticias, fng=fng, diario=diario, pen=pen)
                     msg = armar(s, tf, d, velas, cal, eventos, noticias, fng, sc, diario, pen)
                     if candidatos is not None:
-                        candidatos.append({"score": sc, "sym": s, "tf": tf, "d": d, "msg": msg})
+                        candidatos.append({"score": sc, "sym": s, "tf": tf, "d": d, "msg": msg, "t": velas[-1]["t"],
+                                           "p": velas[-1]["c"], "riesgo": ATR_STOP * cal["atr"][-1], "pen": list(pen)})
                         continue
                     print("\a" + hora + "\n" + msg + "\n")
                     telegram(msg)
@@ -1181,6 +1286,35 @@ def selftest():
     msg2 = armar("ADAUSDT", "30m", -1, baja, cb, [], [], None)
     assert "POSIBLE VENTA" in msg2 and "futuros" in msg2
     print(msg)
+    # --- registro de senales: entrada/stop/objetivo, seguimiento y balance en R ---
+    est_h = {}
+    cand_h = {"score": 80, "sym": "XUSDT", "tf": "4h", "d": -1, "msg": "m", "t": 1000, "p": 100.0, "riesgo": 3.0, "pen": []}
+    registrar(est_h, cand_h, "real", 2000.0)
+    registrar(est_h, dict(cand_h, d=1, sym="YUSDT", t=1000), "prueba", 2000.0)
+    registrar(est_h, {"score": 1, "sym": "Z", "tf": "4h", "d": 1, "msg": "m"}, "real", 2000.0)   # sin precio: no se anota
+    hh = est_h["hist_nuevas"]
+    assert len(hh) == 2 and hh[0]["stop"] == 103.0 and hh[0]["obj"] == 94.0 and hh[1]["stop"] == 97.0 and hh[1]["obj"] == 106.0
+    def v(t, h_, l_, c_): return {"t": t, "h": h_, "l": l_, "c": c_}
+    hh[0] = seguir(hh[0], [v(1000, 200, 1, 100), v(15401000, 101, 93, 95)], 3000.0)   # la vela de la senal se ignora; la siguiente toca el objetivo
+    assert hh[0]["res"] == "obj" and r_de(hh[0]) == RR and abs(hh[0]["mfe"] - 7.0) < 1e-9
+    hh[1] = seguir(hh[1], [v(15401000, 101, 96, 99)], 3000.0)                           # toca el stop
+    assert hh[1]["res"] == "stop" and r_de(hh[1]) == -1.0
+    a_ = registrar(est_h, cand_h, "real", 2000.0) or est_h["hist_nuevas"][-1]
+    a_ = seguir(a_, [v(15401000, 100.5, 97.5, 98.5)], 3000.0)                            # sigue abierta, va ganando
+    assert a_["res"] is None and abs(r_de(a_) - 0.5) < 1e-9
+    ambos = registrar(est_h, cand_h, "real", 2000.0) or est_h["hist_nuevas"][-1]
+    ambos = seguir(ambos, [v(15401000, 104, 90, 98)], 3000.0)                            # stop y objetivo en la misma vela: cuenta stop
+    assert ambos["res"] == "stop"
+    viejo = registrar(est_h, cand_h, "real", 2000.0) or est_h["hist_nuevas"][-1]
+    viejo = seguir(viejo, [], 2000.0 + 4 * 86400)
+    assert viejo["res"] == "vencida"
+    abiertas = [dict(h, res=None, fin=None) for h in est_h["hist_nuevas"][:1]]
+    act = actualizar_historial(abiertas, 3000.0, traer=lambda s_, tf_, t0_: [v(t0_, 100.5, 93.0, 94.0)])
+    assert act[0]["res"] == "obj"
+    txt_h = texto_registro(est_h["hist_nuevas"], 3000.0)
+    assert "Reales" in txt_h and "De prueba" in txt_h and "objetivo" in txt_h and "R" in txt_h
+    assert "Todavia no hay" in texto_registro([], 3000.0)
+
     print("selftest OK")
 
 
@@ -1264,10 +1398,13 @@ def ciclo():
     for k, v in stats["bloqueos"].items():
         acc["bloq"][k] = acc["bloq"].get(k, 0) + v
     est["acc"] = acc
+    hist = cargar_historial() + est.pop("hist_nuevas", [])
+    actualizar_historial(hist, ahora)
+    guardar_historial(hist, ahora)
     hoy = datetime.now(AR).strftime("%Y-%m-%d")
     diario = hora_ar() >= SILENCIO_HASTA and est.get("dia_resumen") != hoy   # primer resumen del dia, ya despierto
     if manual or diario:
-        telegram(resumen_escaneo(stats, cands, umbral, acc))
+        telegram(resumen_escaneo(stats, cands, umbral, acc) + "\n\n" + texto_registro(hist, ahora))
         if diario:
             est["dia_resumen"] = hoy
         est["ult_resumen"] = ahora
